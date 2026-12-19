@@ -1,0 +1,3689 @@
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import {
+  getFirestore,
+  doc,
+  setDoc,
+  updateDoc,
+  deleteField,
+  onSnapshot
+} from 'firebase/firestore';
+import {
+  ChevronLeft,
+  ChevronRight,
+  ChevronDown,
+  ChevronUp,
+  Calendar as CalendarIcon,
+  Search,
+  Bell,
+  Settings,
+  Plus,
+  X,
+  Star,
+  Heart,
+  Cake,
+  Check,
+  CheckSquare,
+  Square,
+  Trash2,
+  Edit3,
+  Clock,
+  MapPin,
+  FileText,
+  Sparkles,
+  Download,
+  Upload,
+  Printer,
+  Filter,
+  Globe,
+  Palette,
+  Info,
+  ExternalLink,
+  RotateCcw,
+  ArrowRight,
+  Layers,
+  List,
+  Grid,
+  Columns,
+  AlertCircle,
+  CheckCircle2,
+  PartyPopper,
+  VolumeX,
+  Cloud,
+  CloudOff,
+  RefreshCw,
+  Copy,
+  Link2,
+  Users,
+  ShieldCheck
+} from 'lucide-react';
+
+// ============================================================================
+// 1. PURE INTEGER SAFE DATE HELPERS (ZERO TIMEZONE BUGS)
+// ============================================================================
+const pad2 = (n) => String(n).padStart(2, '0');
+const makeKey = (y, m, d) => `${y}-${pad2(m)}-${pad2(d)}`;
+const parseKey = (key) => {
+  const [y, m, d] = key.split('-').map(Number);
+  return { y, m, d };
+};
+const isLeapYear = (y) => (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+const getDaysInMonth = (y, m) => {
+  if (m === 2) return isLeapYear(y) ? 29 : 28;
+  return [4, 6, 9, 11].includes(m) ? 30 : 31;
+};
+// Day number since epoch using pure math (no Date parsing timezone issues)
+const keyToEpochDay = (key) => {
+  const { y, m, d } = parseKey(key);
+  let days = 0;
+  for (let yr = 1970; yr < y; yr++) days += isLeapYear(yr) ? 366 : 365;
+  for (let yr = y; yr < 1970; yr++) days -= isLeapYear(yr) ? 366 : 365;
+  for (let mo = 1; mo < m; mo++) days += getDaysInMonth(y, mo);
+  return days + (d - 1);
+};
+const epochDayToKey = (epochDay) => {
+  let rem = epochDay;
+  let y = 1970;
+  if (rem >= 0) {
+    while (rem >= (isLeapYear(y) ? 366 : 365)) {
+      rem -= isLeapYear(y) ? 366 : 365;
+      y++;
+    }
+  } else {
+    while (rem < 0) {
+      y--;
+      rem += isLeapYear(y) ? 366 : 365;
+    }
+  }
+  let m = 1;
+  while (rem >= getDaysInMonth(y, m)) {
+    rem -= getDaysInMonth(y, m);
+    m++;
+  }
+  return makeKey(y, m, rem + 1);
+};
+const addDays = (key, n) => epochDayToKey(keyToEpochDay(key) + n);
+const diffDays = (fromKey, toKey) => keyToEpochDay(toKey) - keyToEpochDay(fromKey);
+// 0 = Monday ... 6 = Sunday (1970-01-01 was Thursday = 3)
+const getWeekdayMon0 = (y, m, d) => {
+  const ed = keyToEpochDay(makeKey(y, m, d));
+  return (((ed + 3) % 7) + 7) % 7;
+};
+const getRealTodayKey = () => {
+  const now = new Date();
+  return makeKey(now.getFullYear(), now.getMonth() + 1, now.getDate());
+};
+const expandRange = (startKey, endKey) => {
+  const res = [];
+  const s = keyToEpochDay(startKey);
+  const e = keyToEpochDay(endKey);
+  for (let i = s; i <= e; i++) res.push(epochDayToKey(i));
+  return res;
+};
+const getNextOccurrence = (mmdd, fromKey) => {
+  const { y } = parseKey(fromKey);
+  const [mm, dd] = mmdd.split('-').map(Number);
+  const thisYearKey = makeKey(y, mm, Math.min(dd, getDaysInMonth(y, mm)));
+  if (diffDays(fromKey, thisYearKey) >= 0) return thisYearKey;
+  return makeKey(y + 1, mm, Math.min(dd, getDaysInMonth(y + 1, mm)));
+};
+
+// ============================================================================
+// 2. OFFICIAL MALAYSIA 2027 DATA (IMMUTABLE, SEPARATE FROM USER STORAGE)
+// ============================================================================
+const ALL_STATES = [
+  { name: 'Johor', group: 'B' },
+  { name: 'Kedah', group: 'A' },
+  { name: 'Kelantan', group: 'A' },
+  { name: 'Melaka', group: 'B' },
+  { name: 'Negeri Sembilan', group: 'B' },
+  { name: 'Pahang', group: 'B' },
+  { name: 'Perak', group: 'B' },
+  { name: 'Perlis', group: 'B' },
+  { name: 'Pulau Pinang', group: 'B' },
+  { name: 'Sabah', group: 'B' },
+  { name: 'Sarawak', group: 'B' },
+  { name: 'Selangor', group: 'B' },
+  { name: 'Terengganu', group: 'A' },
+  { name: 'WP Kuala Lumpur', group: 'B' },
+  { name: 'WP Labuan', group: 'B' },
+  { name: 'WP Putrajaya', group: 'B' }
+];
+const ALL_STATE_NAMES = ALL_STATES.map((s) => s.name);
+
+const SCHOOL_HOLIDAYS_2027 = {
+  B: [
+    { start: '2027-03-06', end: '2027-03-14', name: 'Cuti Penggal 1', type: 'school_term', days: 9 },
+    { start: '2027-05-22', end: '2027-06-06', name: 'Cuti Pertengahan Tahun', type: 'school_term', days: 16 },
+    { start: '2027-08-28', end: '2027-09-05', name: 'Cuti Penggal 2', type: 'school_term', days: 9 },
+    { start: '2027-12-04', end: '2027-12-31', name: 'Cuti Akhir Persekolahan', type: 'school_term', days: 28 }
+  ],
+  A: [
+    { start: '2027-03-05', end: '2027-03-13', name: 'Cuti Penggal 1', type: 'school_term', days: 9 },
+    { start: '2027-05-21', end: '2027-06-05', name: 'Cuti Pertengahan Tahun', type: 'school_term', days: 16 },
+    { start: '2027-08-27', end: '2027-09-04', name: 'Cuti Penggal 2', type: 'school_term', days: 9 },
+    { start: '2027-12-03', end: '2027-12-31', name: 'Cuti Akhir Persekolahan', type: 'school_term', days: 29 }
+  ]
+};
+
+const SCHOOL_FESTIVE_2027 = {
+  B: [
+    { date: '2027-02-05', name: 'Tambahan Cuti Perayaan KPM – Tahun Baharu Cina', states: ALL_STATE_NAMES.filter((s) => !['Kedah', 'Kelantan', 'Terengganu'].includes(s)) },
+    { date: '2027-02-09', name: 'Tambahan Cuti Perayaan KPM – Tahun Baharu Cina', states: ALL_STATE_NAMES.filter((s) => !['Kedah', 'Kelantan', 'Terengganu'].includes(s)) },
+    { date: '2027-02-10', name: 'Tambahan Cuti Perayaan KPM – Tahun Baharu Cina', states: ALL_STATE_NAMES.filter((s) => !['Kedah', 'Kelantan', 'Terengganu'].includes(s)) },
+    { date: '2027-02-11', name: 'Tambahan Cuti Perayaan KPM – Tahun Baharu Cina', states: ALL_STATE_NAMES.filter((s) => !['Kedah', 'Kelantan', 'Terengganu'].includes(s)) },
+    { date: '2027-02-12', name: 'Tambahan Cuti Perayaan KPM – Tahun Baharu Cina', states: ALL_STATE_NAMES.filter((s) => !['Kedah', 'Kelantan', 'Terengganu'].includes(s)) },
+    { date: '2027-05-18', name: 'Tambahan Cuti Perayaan KPM – Hari Raya Qurban', states: ALL_STATE_NAMES.filter((s) => !['Kedah', 'Kelantan', 'Terengganu'].includes(s)) },
+    { date: '2027-05-19', name: 'Tambahan Cuti Perayaan KPM – Hari Raya Qurban', states: ALL_STATE_NAMES.filter((s) => !['Kedah', 'Kelantan', 'Terengganu'].includes(s)) },
+    { date: '2027-05-21', name: 'Tambahan Cuti Perayaan KPM – Hari Wesak', states: ALL_STATE_NAMES.filter((s) => !['Kedah', 'Kelantan', 'Terengganu'].includes(s)) },
+    { date: '2027-10-27', name: 'Tambahan Cuti Perayaan KPM – Hari Deepavali', states: ALL_STATE_NAMES.filter((s) => !['Kedah', 'Kelantan', 'Terengganu', 'Sarawak'].includes(s)) },
+    { date: '2027-10-29', name: 'Tambahan Cuti Perayaan KPM – Hari Deepavali', states: ALL_STATE_NAMES.filter((s) => !['Kedah', 'Kelantan', 'Terengganu', 'Sarawak'].includes(s)) },
+    { date: '2027-10-28', name: 'Tambahan Cuti Perayaan KPM – Hari Deepavali (Sarawak sahaja)', states: ['Sarawak'] }
+  ],
+  A: [
+    { date: '2027-02-08', name: 'Tambahan Cuti Perayaan KPM – Tahun Baharu Cina', states: ['Kelantan', 'Terengganu'] },
+    { date: '2027-02-09', name: 'Tambahan Cuti Perayaan KPM – Tahun Baharu Cina', states: ['Kedah', 'Kelantan', 'Terengganu'] },
+    { date: '2027-02-10', name: 'Tambahan Cuti Perayaan KPM – Tahun Baharu Cina', states: ['Kedah', 'Kelantan', 'Terengganu'] },
+    { date: '2027-02-11', name: 'Tambahan Cuti Perayaan KPM – Tahun Baharu Cina', states: ['Kedah', 'Kelantan', 'Terengganu'] },
+    { date: '2027-03-14', name: 'Tambahan Cuti Perayaan KPM – Hari Raya Puasa', states: ['Kedah', 'Kelantan', 'Terengganu'] },
+    { date: '2027-05-16', name: 'Tambahan Cuti Perayaan KPM – Hari Raya Qurban', states: ['Kedah', 'Kelantan', 'Terengganu'] },
+    { date: '2027-05-18', name: 'Tambahan Cuti Perayaan KPM – Hari Raya Qurban', states: ['Kedah'] },
+    { date: '2027-05-19', name: 'Tambahan Cuti Perayaan KPM – Hari Raya Qurban', states: ['Kedah', 'Kelantan', 'Terengganu'] },
+    { date: '2027-10-27', name: 'Tambahan Cuti Perayaan KPM – Hari Deepavali', states: ['Kedah', 'Kelantan', 'Terengganu'] }
+  ]
+};
+
+const FEDERAL_HOLIDAYS_2027 = [
+  { date: '2027-02-06', name: 'Tahun Baharu Cina', states: ALL_STATE_NAMES, tentative: false },
+  { date: '2027-02-07', name: 'Tahun Baharu Cina (Hari Kedua)', states: ALL_STATE_NAMES, tentative: false },
+  { date: '2027-03-10', name: 'Hari Raya Puasa', states: ALL_STATE_NAMES, tentative: true },
+  { date: '2027-03-11', name: 'Hari Raya Puasa (Hari Kedua)', states: ALL_STATE_NAMES, tentative: true },
+  { date: '2027-05-01', name: 'Hari Pekerja', states: ALL_STATE_NAMES, tentative: false },
+  { date: '2027-05-17', name: 'Hari Raya Qurban', states: ALL_STATE_NAMES, tentative: true },
+  { date: '2027-05-18', name: 'Hari Raya Qurban (Hari Kedua)', states: ['Kedah', 'Kelantan', 'Perlis', 'Terengganu'], tentative: true },
+  { date: '2027-05-20', name: 'Hari Wesak', states: ALL_STATE_NAMES, tentative: false },
+  { date: '2027-06-06', name: 'Awal Muharam (Maal Hijrah)', states: ALL_STATE_NAMES, tentative: true },
+  { date: '2027-06-07', name: 'Hari Keputeraan Rasmi Seri Paduka Baginda Yang di-Pertuan Agong', states: ALL_STATE_NAMES, tentative: false },
+  { date: '2027-08-15', name: 'Hari Keputeraan Nabi Muhammad S.A.W. (Maulidur Rasul)', states: ALL_STATE_NAMES, tentative: true },
+  { date: '2027-08-31', name: 'Hari Kebangsaan', states: ALL_STATE_NAMES, tentative: false },
+  { date: '2027-09-16', name: 'Hari Malaysia', states: ALL_STATE_NAMES, tentative: false },
+  { date: '2027-10-28', name: 'Hari Deepavali', states: ALL_STATE_NAMES.filter((s) => s !== 'Sarawak'), tentative: true },
+  { date: '2027-12-25', name: 'Hari Krismas', states: ALL_STATE_NAMES, tentative: false }
+];
+
+const STATE_HOLIDAYS_2027 = [
+  { date: '2027-01-01', name: 'Tahun Baharu 2027', states: ['Melaka', 'Negeri Sembilan', 'Pahang', 'Perak', 'Pulau Pinang', 'Sabah', 'Sarawak', 'Selangor', 'WP Kuala Lumpur', 'WP Labuan', 'WP Putrajaya'] },
+  { date: '2027-01-06', name: 'Israk dan Mikraj', states: ['Kedah', 'Negeri Sembilan', 'Perlis', 'Terengganu'], tentative: true },
+  { date: '2027-01-14', name: 'Hari Keputeraan Yang di-Pertuan Besar Negeri Sembilan', states: ['Negeri Sembilan'] },
+  { date: '2027-01-22', name: 'Hari Thaipusam', states: ['Johor', 'Negeri Sembilan', 'Perak', 'Pulau Pinang', 'Selangor', 'WP Kuala Lumpur', 'WP Putrajaya'] },
+  { date: '2027-02-01', name: 'Hari Wilayah Persekutuan', states: ['WP Kuala Lumpur', 'WP Labuan', 'WP Putrajaya'] },
+  { date: '2027-02-08', name: 'Awal Ramadan', states: ['Johor', 'Kedah'], tentative: true },
+  { date: '2027-02-20', name: 'Hari Pengisytiharan Tarikh Kemerdekaan', states: ['Melaka'] },
+  { date: '2027-02-24', name: 'Hari Nuzul Al-Quran', states: ['Kelantan', 'Pahang', 'Perak', 'Perlis', 'Pulau Pinang', 'Selangor', 'Terengganu', 'WP Kuala Lumpur', 'WP Labuan', 'WP Putrajaya'], tentative: true },
+  { date: '2027-03-04', name: 'Hari Ulang Tahun Pertabalan Sultan Terengganu', states: ['Terengganu'] },
+  { date: '2027-03-12', name: 'Hari Raya Puasa (Hari Ketiga)', states: ['Melaka'], tentative: true },
+  { date: '2027-03-23', name: 'Hari Keputeraan Sultan Johor', states: ['Johor'] },
+  { date: '2027-03-26', name: 'Good Friday', states: ['Sabah', 'Sarawak'] },
+  { date: '2027-03-30', name: 'Hari Jadi Yang di-Pertua Negeri Sabah', states: ['Sabah'] },
+  { date: '2027-04-26', name: 'Hari Keputeraan Sultan Terengganu', states: ['Terengganu'] },
+  { date: '2027-05-16', name: 'Hari Arafah', states: ['Kelantan', 'Terengganu'], tentative: true },
+  { date: '2027-05-17', name: 'Hari Ulang Tahun Keputeraan Raja Perlis', states: ['Perlis'] },
+  { date: '2027-05-22', name: 'Hari Hol Almarhum Sultan Ahmad Shah', states: ['Pahang'] },
+  { date: '2027-05-30', name: 'Pesta Kaamatan (Pesta Menuai)', states: ['Sabah', 'WP Labuan'] },
+  { date: '2027-05-31', name: 'Pesta Kaamatan (Pesta Menuai) (Hari Kedua)', states: ['Sabah', 'WP Labuan'] },
+  { date: '2027-06-01', name: 'Perayaan Hari Gawai Dayak', states: ['Sarawak'] },
+  { date: '2027-06-02', name: 'Perayaan Hari Gawai Dayak (Hari Kedua)', states: ['Sarawak'] },
+  { date: '2027-06-20', name: 'Hari Keputeraan Sultan Kedah', states: ['Kedah'] },
+  { date: '2027-07-07', name: 'Hari Ulang Tahun Perisytiharan Tapak Warisan Dunia', states: ['Pulau Pinang'] },
+  { date: '2027-07-10', name: 'Hari Jadi Yang di-Pertua Negeri Pulau Pinang', states: ['Pulau Pinang'] },
+  { date: '2027-07-11', name: 'Hari Hol Almarhum Sultan Iskandar', states: ['Johor'] },
+  { date: '2027-07-22', name: 'Hari Kemerdekaan Sarawak', states: ['Sarawak'] },
+  { date: '2027-07-30', name: 'Hari Keputeraan Sultan Pahang', states: ['Pahang'] },
+  { date: '2027-08-24', name: 'Hari Jadi Yang di-Pertua Negeri Melaka', states: ['Melaka'] },
+  { date: '2027-09-29', name: 'Hari Keputeraan Sultan Kelantan', states: ['Kelantan'] },
+  { date: '2027-09-30', name: 'Hari Keputeraan Sultan Kelantan (Hari Kedua)', states: ['Kelantan'] },
+  { date: '2027-10-09', name: 'Hari Jadi Yang di-Pertua Negeri Sarawak', states: ['Sarawak'] },
+  { date: '2027-11-05', name: 'Hari Keputeraan Sultan Perak', states: ['Perak'] },
+  { date: '2027-12-11', name: 'Hari Keputeraan Sultan Selangor', states: ['Selangor'] },
+  { date: '2027-12-24', name: 'Christmas Eve', states: ['Sabah'] },
+  { date: '2027-12-26', name: 'Israk dan Mikraj', states: ['Kedah', 'Negeri Sembilan', 'Perlis', 'Terengganu'], tentative: true }
+];
+
+const REPLACEMENT_HOLIDAYS_2027 = [
+  { date: '2027-02-08', name: 'Cuti Ganti Tahun Baharu Cina (Hari Kedua)', states: ['Kelantan', 'Melaka', 'Negeri Sembilan', 'Pahang', 'Perak', 'Perlis', 'Pulau Pinang', 'Sabah', 'Sarawak', 'Selangor', 'Terengganu', 'WP Kuala Lumpur', 'WP Labuan', 'WP Putrajaya'] },
+  { date: '2027-02-09', name: 'Cuti Ganti Tahun Baharu Cina (Hari Kedua)', states: ['Johor'] },
+  { date: '2027-05-02', name: 'Cuti Ganti Hari Pekerja', states: ['Kelantan', 'Terengganu'] },
+  { date: '2027-06-01', name: 'Cuti Ganti Pesta Kaamatan', states: ['Sabah', 'WP Labuan'] },
+  { date: '2027-06-08', name: 'Cuti Ganti Awal Muharam (Maal Hijrah)', states: ['Johor', 'Melaka', 'Negeri Sembilan', 'Pahang', 'Perak', 'Perlis', 'Pulau Pinang', 'Sabah', 'Sarawak', 'Selangor', 'WP Kuala Lumpur', 'WP Labuan', 'WP Putrajaya'] },
+  { date: '2027-07-12', name: 'Cuti Ganti Hari Hol Almarhum Sultan Iskandar', states: ['Johor'] },
+  { date: '2027-08-16', name: 'Cuti Ganti Maulidur Rasul', states: ['Johor', 'Melaka', 'Negeri Sembilan', 'Pahang', 'Perak', 'Perlis', 'Pulau Pinang', 'Sabah', 'Sarawak', 'Selangor', 'WP Kuala Lumpur', 'WP Labuan', 'WP Putrajaya'] },
+  { date: '2027-12-26', name: 'Cuti Ganti Hari Krismas', states: ['Kelantan'] },
+  { date: '2027-12-27', name: 'Cuti Ganti Hari Krismas', states: ['Terengganu'] },
+  { date: '2027-12-27', name: 'Cuti Ganti Israk dan Mikraj', states: ['Negeri Sembilan', 'Perlis'] }
+];
+
+const HOLIDAY_EXPLANATIONS_ZH = {
+  'Tahun Baharu 2027': '元旦新年',
+  'Tahun Baharu Cina': '农历新年',
+  'Tahun Baharu Cina (Hari Kedua)': '农历新年初二',
+  'Hari Raya Puasa': '开斋节',
+  'Hari Raya Puasa (Hari Kedua)': '开斋节第二天',
+  'Hari Raya Puasa (Hari Ketiga)': '开斋节第三天',
+  'Hari Pekerja': '劳动节',
+  'Hari Raya Qurban': '哈芝节',
+  'Hari Raya Qurban (Hari Kedua)': '哈芝节第二天',
+  'Hari Wesak': '卫塞节',
+  'Awal Muharam (Maal Hijrah)': '回历新年',
+  'Hari Keputeraan Rasmi Seri Paduka Baginda Yang di-Pertuan Agong': '国家元首华诞',
+  'Hari Keputeraan Nabi Muhammad S.A.W. (Maulidur Rasul)': '先知穆罕默德诞辰',
+  'Hari Kebangsaan': '马来西亚国庆日',
+  'Hari Malaysia': '马来西亚日',
+  'Hari Deepavali': '屠妖节',
+  'Hari Krismas': '圣诞节',
+  'Hari Thaipusam': '大宝森节',
+  'Hari Nuzul Al-Quran': '古兰经降世日',
+  'Hari Keputeraan Sultan Selangor': '雪兰莪苏丹华诞',
+  'Cuti Penggal 1': '第一学期假期',
+  'Cuti Pertengahan Tahun': '年中假期',
+  'Cuti Penggal 2': '第二学期假期',
+  'Cuti Akhir Persekolahan': '年终学校假期'
+};
+
+// Preloaded Personal Birthdays & Anniversary (recurring MM-DD, no birth years/ages)
+const DEFAULT_BIRTHDAYS = [
+  { id: 'b-dad', mmdd: '02-27', nameZh: '爸爸', nameMs: 'Ayah', nameEn: 'Dad', builtIn: true },
+  { id: 'b-jk', mmdd: '05-22', nameZh: '俊康（Henry）', nameMs: 'Jun Kang (Henry)', nameEn: 'Henry (俊康)', builtIn: true },
+  { id: 'b-yb', mmdd: '07-01', nameZh: '弟弟', nameMs: 'Adik Lelaki', nameEn: 'Younger Brother', builtIn: true },
+  { id: 'b-mum', mmdd: '08-13', nameZh: '妈妈', nameMs: 'Ibu', nameEn: 'Mum', builtIn: true },
+  { id: 'b-ob', mmdd: '09-19', nameZh: '哥哥', nameMs: 'Abang', nameEn: 'Older Brother', builtIn: true },
+  { id: 'b-xr', mmdd: '12-10', nameZh: '欣茹', nameMs: 'Xin Ru (欣茹)', nameEn: 'Xin Ru (欣茹)', builtIn: true },
+  { id: 'b-jkmom', mmdd: '12-11', nameZh: '俊康（Henry）妈妈', nameMs: 'Ibu Henry (俊康妈妈)', nameEn: "Henry's Mother (俊康妈妈)", builtIn: true }
+];
+
+const DEFAULT_ANNIVERSARIES = [
+  {
+    id: 'a-xr-jk',
+    mmdd: '01-01',
+    titleZh: '欣茹 & 俊康（Henry）恋爱纪念日',
+    titleMs: 'Ulang Tahun Cinta Xin Ru & Henry (俊康)',
+    titleEn: "Xin Ru & Henry's Relationship Anniversary",
+    greeting: 'Happy Anniversary, 欣茹 & 俊康 (Henry) ❤️',
+    builtIn: true
+  }
+];
+
+// Combine official Malaysia 2027 holiday and KPM school holiday metadata for a given date
+const getDateOfficialInfo = (dateKey, selectedState, schoolGroup) => {
+  const schoolTerms = SCHOOL_HOLIDAYS_2027[schoolGroup] || [];
+  const matchedTerm = schoolTerms.find((s) => dateKey >= s.start && dateKey <= s.end) || null;
+  const isSchoolTerm = Boolean(matchedTerm);
+  const schoolTermLabel = matchedTerm ? matchedTerm.name : null;
+
+  const festiveEntries = (SCHOOL_FESTIVE_2027[schoolGroup] || []).filter(
+    (f) => f.date === dateKey && f.states.includes(selectedState)
+  );
+  const isSchoolFestive = festiveEntries.length > 0;
+  const schoolFestiveLabels = festiveEntries.map((f) => f.name);
+
+  const federalHolidays = FEDERAL_HOLIDAYS_2027.filter(
+    (h) => h.date === dateKey && h.states.includes(selectedState)
+  );
+  const stateHolidays = STATE_HOLIDAYS_2027.filter(
+    (h) => h.date === dateKey && h.states.includes(selectedState)
+  );
+  const replacementHolidays = REPLACEMENT_HOLIDAYS_2027.filter(
+    (h) => h.date === dateKey && h.states.includes(selectedState)
+  );
+
+  const otherStateHolidays = [
+    ...FEDERAL_HOLIDAYS_2027.filter((h) => h.date === dateKey && !h.states.includes(selectedState)),
+    ...STATE_HOLIDAYS_2027.filter((h) => h.date === dateKey && !h.states.includes(selectedState)),
+    ...REPLACEMENT_HOLIDAYS_2027.filter((h) => h.date === dateKey && !h.states.includes(selectedState))
+  ];
+
+  const hasYellowHighlight =
+    isSchoolTerm ||
+    isSchoolFestive ||
+    federalHolidays.length > 0 ||
+    stateHolidays.length > 0 ||
+    replacementHolidays.length > 0;
+
+  return {
+    isSchoolTerm,
+    schoolTermLabel,
+    isSchoolFestive,
+    schoolFestiveLabels,
+    federalHolidays,
+    stateHolidays,
+    replacementHolidays,
+    otherStateHolidays,
+    hasYellowHighlight
+  };
+};
+
+// ============================================================================
+// 3. TRANSLATIONS (zh default, ms, en)
+// ============================================================================
+const I18N = {
+  zh: {
+    appTitle: 'MY LIFE CALENDAR 2027',
+    appSubtitle: 'Every date tells a story.',
+    months: ['一月', '二月', '三月', '四月', '五月', '六月', '七月', '八月', '九月', '十月', '十一月', '十二月'],
+    weekdaysShort: ['一', '二', '三', '四', '五', '六', '日'],
+    weekdaysFull: ['星期一', '星期二', '星期三', '星期四', '星期五', '星期六', '星期日'],
+    today: '今天',
+    monthView: '月视图',
+    weekView: '周视图',
+    agendaView: '日程',
+    yearView: '全年总览',
+    searchPlaceholder: '搜索生日、假期、日程、笔记、任务...',
+    group: '组别',
+    state: '州属',
+    upcomingEvents: '即将到来的重要日子',
+    upcomingBirthday: '下一个生日',
+    thisMonthHighlights: '本月亮点',
+    monthlyStats: '本月概览与统计',
+    schoolHolidayDays: '学校假期天数',
+    publicHolidays: '公共假期',
+    personalEvents: '个人日程',
+    birthdays: '生日',
+    pendingTasks: '待办任务',
+    completedTasks: '已完成任务',
+    dailyNotes: '每日笔记',
+    todoList: '每日待办',
+    events: '日程安排',
+    addNotePlaceholder: '记下今天的重要事项、想法或提醒...',
+    saveNote: '保存笔记',
+    addTask: '添加任务',
+    taskPlaceholder: '例如：准备明天开会的文件',
+    addEvent: '添加日程',
+    addBirthday: '添加生日',
+    pending: '待完成',
+    completed: '已完成',
+    priorityHigh: '高',
+    priorityMedium: '中',
+    priorityLow: '低',
+    allDay: '全天',
+    celebrate: '重播庆祝动画',
+    replay: '重播动画',
+    close: '关闭',
+    favourite: '收藏日期',
+    noEvents: '这一天暂时没有记录，随时添加笔记或任务吧。',
+    dataSources: '官方数据来源与核验说明',
+    lastVerified: '最后核验日期：2026-12-19',
+    tentativeNote: '* 标注的伊斯兰教节日及屠妖节日期仍须以政府正式宪报宣布为准。',
+    filters: {
+      all: '全部',
+      birthday: '生日',
+      anniversary: '纪念日',
+      school: '学校假期',
+      public: '公共假期',
+      event: '个人日程',
+      task: '待办任务'
+    },
+    legend: {
+      schoolTerm: '学校假期 (Penggal)',
+      schoolFestive: 'KPM 额外节日假期',
+      federal: '联邦公共假期',
+      state: '州属公假 & 补假',
+      otherState: '其他州属公假 (无黄底)',
+      birthday: '生日',
+      anniversary: '纪念日',
+      event: '个人日程',
+      task: '待办任务'
+    },
+    daysLeft: (n) => (n === 0 ? '就在今天！' : `还有 ${n} 天！`),
+    birthdayCountdown: (name, n) => (n === 0 ? `今天是${name}的生日！🎂` : `${name}的生日还有 ${n} 天！`),
+    annivCountdown: (n) => (n === 0 ? '今天是恋爱纪念日！❤️' : `距离恋爱纪念日还有 ${n} 天！`),
+    schoolCountdown: (n) => (n === 0 ? '学校假期今天开始！' : `学校假期还有 ${n} 天开始！`),
+    settings: '设置与备份',
+    theme: '主题配色',
+    animations: '庆祝动画',
+    backup: '数据备份与导出',
+    exportJson: '导出备份 (JSON)',
+    importJson: '导入备份 (JSON)',
+    exportIcs: '导出日历 (ICS)',
+    printCal: '打印日历',
+    reminders: '提醒中心',
+    enableNotif: '开启浏览器通知',
+    autoSaved: '已云端同步',
+    expandHeader: '展开',
+    collapseHeader: '收起',
+    titleAndSettings: '标题与设置',
+    syncStatusSynced: '已同步',
+    syncStatusSyncing: '同步中',
+    syncStatusConnecting: '连接中',
+    syncStatusError: '异常',
+    syncStatusOffline: '仅本地',
+    syncTitle: '跨设备云端实时同步',
+    syncSubtitle: '电脑与手机打开同一日历即可实时同步日程、备忘录和待办。',
+    syncModeAccount: '专属账号同步（推荐）',
+    syncModeAccountDesc: '电脑和手机登录同一账号时，打开网页即自动实时同步。',
+    syncModeRoom: '同步口令模式（跨设备 / 共享）',
+    syncModeRoomDesc: '若手机未登录同一账号，或想和 Henry 共同编辑，输入相同口令即可实时同步。',
+    syncCodePlaceholder: '至少 4 位字母/数字，如 xinru-henry-2027',
+    syncCodeError: '请输入至少 4 位英文字母、数字、- 或 _',
+    syncConnect: '连接口令',
+    syncMergeOnSwitch: '连接时保留并合并当前页面的记录',
+    syncCopyCode: '复制口令',
+    syncCopyLink: '复制同步链接',
+    syncMyId: '当前设备账号 ID',
+    syncLastTime: '最近同步',
+    syncNow: '刷新同步',
+    syncStorageHint: '所有日程、笔记与待办已切换为云端实时保存，更换设备也不怕丢失。'
+  },
+  ms: {
+    appTitle: 'MY LIFE CALENDAR 2027',
+    appSubtitle: 'Every date tells a story.',
+    months: ['Januari', 'Februari', 'Mac', 'April', 'Mei', 'Jun', 'Julai', 'Ogos', 'September', 'Oktober', 'November', 'Disember'],
+    weekdaysShort: ['Isn', 'Sel', 'Rab', 'Kha', 'Jum', 'Sab', 'Aha'],
+    weekdaysFull: ['Isnin', 'Selasa', 'Rabu', 'Khamis', 'Jumaat', 'Sabtu', 'Ahad'],
+    today: 'Hari Ini',
+    monthView: 'Bulan',
+    weekView: 'Minggu',
+    agendaView: 'Agenda',
+    yearView: 'Tahunan',
+    searchPlaceholder: 'Cari hari jadi, cuti, acara, nota, tugasan...',
+    group: 'Kumpulan',
+    state: 'Negeri',
+    upcomingEvents: 'Acara Akan Datang',
+    upcomingBirthday: 'Hari Jadi Seterusnya',
+    thisMonthHighlights: 'Sorotan Bulan Ini',
+    monthlyStats: 'Ringkasan & Statistik Bulanan',
+    schoolHolidayDays: 'Hari Cuti Sekolah',
+    publicHolidays: 'Cuti Umum',
+    personalEvents: 'Acara Peribadi',
+    birthdays: 'Hari Jadi',
+    pendingTasks: 'Tugasan Tertunda',
+    completedTasks: 'Tugasan Selesai',
+    dailyNotes: 'Nota Harian',
+    todoList: 'Senarai Tugasan',
+    events: 'Acara Berjadual',
+    addNotePlaceholder: 'Tulis nota peribadi, idea atau peringatan...',
+    saveNote: 'Simpan Nota',
+    addTask: 'Tambah Tugasan',
+    taskPlaceholder: 'Contoh: Sediakan dokumen untuk esok',
+    addEvent: 'Tambah Acara',
+    addBirthday: 'Tambah Hari Jadi',
+    pending: 'Belum Selesai',
+    completed: 'Selesai',
+    priorityHigh: 'Tinggi',
+    priorityMedium: 'Sederhana',
+    priorityLow: 'Rendah',
+    allDay: 'Sepanjang Hari',
+    celebrate: 'Main Semula Animasi',
+    replay: 'Main Semula',
+    close: 'Tutup',
+    favourite: 'Tandakan Kegemaran',
+    noEvents: 'Tiada rekod pada tarikh ini. Tambah nota atau tugasan bila-bila masa.',
+    dataSources: 'Sumber Data Rasmi & Pengesahan',
+    lastVerified: 'Terakhir disahkan: 2026-12-19',
+    tentativeNote: '* Tarikh perayaan Islam & Deepavali tertakluk kepada perubahan rasmi kerajaan.',
+    filters: {
+      all: 'Semua',
+      birthday: 'Hari Jadi',
+      anniversary: 'Ulang Tahun',
+      school: 'Cuti Sekolah',
+      public: 'Cuti Umum',
+      event: 'Acara Peribadi',
+      task: 'Tugasan'
+    },
+    legend: {
+      schoolTerm: 'Cuti Sekolah (Penggal)',
+      schoolFestive: 'Tambahan Cuti Perayaan KPM',
+      federal: 'Cuti Umum Persekutuan',
+      state: 'Cuti Negeri & Cuti Ganti',
+      otherState: 'Cuti Negeri Lain (tiada kuning)',
+      birthday: 'Hari Jadi',
+      anniversary: 'Ulang Tahun',
+      event: 'Acara Peribadi',
+      task: 'Tugasan'
+    },
+    daysLeft: (n) => (n === 0 ? 'Hari ini!' : `${n} hari lagi`),
+    birthdayCountdown: (name, n) => (n === 0 ? `Hari ini hari jadi ${name}! 🎂` : `Hari jadi ${name} dalam ${n} hari lagi!`),
+    annivCountdown: (n) => (n === 0 ? 'Hari ini ulang tahun percintaan! ❤️' : `Ulang tahun percintaan dalam ${n} hari lagi!`),
+    schoolCountdown: (n) => (n === 0 ? 'Cuti sekolah bermula hari ini!' : `Cuti sekolah bermula dalam ${n} hari lagi!`),
+    settings: 'Tetapan & Sandaran',
+    theme: 'Tema Warna',
+    animations: 'Animasi Sambutan',
+    backup: 'Sandaran & Eksport',
+    exportJson: 'Eksport Sandaran (JSON)',
+    importJson: 'Import Sandaran (JSON)',
+    exportIcs: 'Eksport Kalendar (ICS)',
+    printCal: 'Cetak Kalendar',
+    reminders: 'Peringatan',
+    enableNotif: 'Aktifkan Notifikasi Pelayar',
+    autoSaved: 'Disegerak ke awan',
+    expandHeader: 'Buka',
+    collapseHeader: 'Tutup',
+    titleAndSettings: 'Tajuk & Tetapan',
+    syncStatusSynced: 'Disegerak',
+    syncStatusSyncing: 'Menyegerak',
+    syncStatusConnecting: 'Menyambung',
+    syncStatusError: 'Ralat',
+    syncStatusOffline: 'Lokal',
+    syncTitle: 'Segerak Awan Masa Nyata',
+    syncSubtitle: 'Buka di komputer dan telefon untuk segerakkan acara, nota dan tugasan secara automatik.',
+    syncModeAccount: 'Akaun Peribadi (Automatik)',
+    syncModeAccountDesc: 'Apabila komputer & telefon log masuk akaun sama, data disegerak secara automatik.',
+    syncModeRoom: 'Kod Segerak (Rentas Peranti / Kongsi)',
+    syncModeRoomDesc: 'Jika telefon menggunakan akaun berbeza atau ingin berkongsi dengan Henry, masukkan kod yang sama.',
+    syncCodePlaceholder: 'Sekurang-kurangnya 4 aksara, cth. xinru-henry-2027',
+    syncCodeError: 'Sila masukkan sekurang-kurangnya 4 huruf, nombor, - atau _',
+    syncConnect: 'Sambung Kod',
+    syncMergeOnSwitch: 'Kekal dan gabungkan rekod semasa apabila menyambung',
+    syncCopyCode: 'Salin Kod',
+    syncCopyLink: 'Salin Pautan',
+    syncMyId: 'ID Akaun Peranti Ini',
+    syncLastTime: 'Terakhir disegerak',
+    syncNow: 'Muat Semula Segerak',
+    syncStorageHint: 'Semua acara, nota dan tugasan kini disimpan secara automatik di awan.'
+  },
+  en: {
+    appTitle: 'MY LIFE CALENDAR 2027',
+    appSubtitle: 'Every date tells a story.',
+    months: ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'],
+    weekdaysShort: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
+    weekdaysFull: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'],
+    today: 'Today',
+    monthView: 'Month',
+    weekView: 'Week',
+    agendaView: 'Agenda',
+    yearView: 'Year Overview',
+    searchPlaceholder: 'Search birthdays, holidays, events, notes, tasks...',
+    group: 'Group',
+    state: 'State',
+    upcomingEvents: 'Upcoming Events',
+    upcomingBirthday: 'Next Birthday',
+    thisMonthHighlights: "This Month's Highlights",
+    monthlyStats: 'Monthly Overview & Statistics',
+    schoolHolidayDays: 'School Holiday Days',
+    publicHolidays: 'Public Holidays',
+    personalEvents: 'Personal Events',
+    birthdays: 'Birthdays',
+    pendingTasks: 'Pending Tasks',
+    completedTasks: 'Completed Tasks',
+    dailyNotes: 'Daily Notes',
+    todoList: 'Daily To-Do List',
+    events: 'Scheduled Events',
+    addNotePlaceholder: 'Remember to prepare documents for tomorrow...',
+    saveNote: 'Save Note',
+    addTask: 'Add Task',
+    taskPlaceholder: 'e.g., Prepare documents for tomorrow',
+    addEvent: 'Add Event',
+    addBirthday: 'Add Birthday',
+    pending: 'Pending',
+    completed: 'Completed',
+    priorityHigh: 'High',
+    priorityMedium: 'Medium',
+    priorityLow: 'Low',
+    allDay: 'All-day',
+    celebrate: 'Replay Celebration',
+    replay: 'Replay Animation',
+    close: 'Close',
+    favourite: 'Favourite Date',
+    noEvents: 'No events on this date yet. Feel free to add notes or tasks.',
+    dataSources: 'Official Data Sources & Verification',
+    lastVerified: 'Last verified: 2026-12-19',
+    tentativeNote: '* Islamic holidays & Deepavali dates are subject to official government announcement.',
+    filters: {
+      all: 'All Events',
+      birthday: 'Birthdays',
+      anniversary: 'Anniversaries',
+      school: 'School Holidays',
+      public: 'Public Holidays',
+      event: 'Personal Events',
+      task: 'Tasks'
+    },
+    legend: {
+      schoolTerm: 'School Holidays (Term)',
+      schoolFestive: 'KPM Extra Festive Holidays',
+      federal: 'Federal Public Holidays',
+      state: 'State Holiday & Replacement',
+      otherState: 'Other State Holidays (neutral)',
+      birthday: 'Birthday',
+      anniversary: 'Anniversary',
+      event: 'Personal Event',
+      task: 'To-Do Task'
+    },
+    daysLeft: (n) => (n === 0 ? 'Today!' : `In ${n} days`),
+    birthdayCountdown: (name, n) => (n === 0 ? `Happy Birthday, ${name}! 🎂` : `${name}'s birthday is in ${n} days!`),
+    annivCountdown: (n) => (n === 0 ? 'Happy Anniversary today! ❤️' : `Relationship anniversary in ${n} days!`),
+    schoolCountdown: (n) => (n === 0 ? 'School holiday starts today!' : `School holiday starts in ${n} days!`),
+    settings: 'Settings & Backup',
+    theme: 'Theme Palette',
+    animations: 'Celebration Animations',
+    backup: 'Data Backup & Export',
+    exportJson: 'Export Backup (JSON)',
+    importJson: 'Import Backup (JSON)',
+    exportIcs: 'Export Calendar (ICS)',
+    printCal: 'Print Calendar',
+    reminders: 'Reminders',
+    enableNotif: 'Enable Browser Notifications',
+    autoSaved: 'Cloud synced',
+    expandHeader: 'Expand',
+    collapseHeader: 'Collapse',
+    titleAndSettings: 'Title & Settings',
+    syncStatusSynced: 'Synced',
+    syncStatusSyncing: 'Syncing',
+    syncStatusConnecting: 'Connecting',
+    syncStatusError: 'Error',
+    syncStatusOffline: 'Offline',
+    syncTitle: 'Cross-Device Cloud Sync',
+    syncSubtitle: 'Open on desktop and phone to sync events, notes, and to-dos in real time.',
+    syncModeAccount: 'Private Account Sync (Auto)',
+    syncModeAccountDesc: 'Syncs automatically when desktop and phone are signed into the same account.',
+    syncModeRoom: 'Sync Code Mode (Cross-Device / Share)',
+    syncModeRoomDesc: 'Use the same code if your phone uses a different session or to share with Henry.',
+    syncCodePlaceholder: 'At least 4 chars, e.g. xinru-henry-2027',
+    syncCodeError: 'Please enter at least 4 letters, numbers, - or _',
+    syncConnect: 'Connect Code',
+    syncMergeOnSwitch: 'Keep and merge current records when connecting',
+    syncCopyCode: 'Copy Code',
+    syncCopyLink: 'Copy Link',
+    syncMyId: 'Current Account ID',
+    syncLastTime: 'Last synced',
+    syncNow: 'Refresh Sync',
+    syncStorageHint: 'Events, notes, and tasks are now saved live to the cloud across devices.'
+  }
+};
+
+// ============================================================================
+// 4. CLOUD SYNC INITIALIZATION & CONFLICT-FREE DATA HELPERS
+// ============================================================================
+const hasCloudConfig = typeof __firebase_config !== 'undefined' && Boolean(__firebase_config);
+let cloudApp = null;
+let auth = null;
+let db = null;
+if (hasCloudConfig) {
+  try {
+    const parsedConfig = typeof __firebase_config === 'string' ? JSON.parse(__firebase_config) : __firebase_config;
+    cloudApp = initializeApp(parsedConfig);
+    auth = getAuth(cloudApp);
+    db = getFirestore(cloudApp);
+  } catch (err) {
+    console.error('Cloud init failed:', err);
+  }
+}
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+const rand4 = () => Math.random().toString(36).slice(2, 6);
+const formatNowTime = () => {
+  const now = new Date();
+  return `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
+};
+const sanitizeRoomCode = (raw) =>
+  String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 32);
+const getInitialRoomFromUrl = () => {
+  if (typeof window === 'undefined') return '';
+  try {
+    const raw = new URLSearchParams(window.location.search).get('room');
+    const clean = sanitizeRoomCode(raw);
+    return clean.length >= 4 ? clean : '';
+  } catch {
+    return '';
+  }
+};
+
+// Convert between Firestore conflict-free flat maps and UI state shapes
+const listToIdMap = (list) => {
+  const map = {};
+  (Array.isArray(list) ? list : []).forEach((item) => {
+    if (item && item.id) map[item.id] = item;
+  });
+  return map;
+};
+const notesByDateToMap = (notesObj) => {
+  const map = {};
+  Object.entries(notesObj || {}).forEach(([dateKey, list]) => {
+    (Array.isArray(list) ? list : []).forEach((n) => {
+      if (n && n.id) map[n.id] = { ...n, date: n.date || dateKey };
+    });
+  });
+  return map;
+};
+const tasksByDateToMap = (tasksObj) => {
+  const map = {};
+  Object.entries(tasksObj || {}).forEach(([dateKey, list]) => {
+    (Array.isArray(list) ? list : []).forEach((tk) => {
+      if (tk && tk.id) map[tk.id] = { ...tk, date: tk.date || dateKey, deadline: tk.deadline || dateKey };
+    });
+  });
+  return map;
+};
+const mapToNotesByDate = (notesById) => {
+  const grouped = {};
+  Object.values(notesById || {}).forEach((n) => {
+    if (!n || !n.id || !n.date) return;
+    if (!grouped[n.date]) grouped[n.date] = [];
+    grouped[n.date].push(n);
+  });
+  Object.keys(grouped).forEach((d) => {
+    grouped[d].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  });
+  return grouped;
+};
+const mapToTasksByDate = (tasksById) => {
+  const grouped = {};
+  Object.values(tasksById || {}).forEach((tk) => {
+    if (!tk || !tk.id) return;
+    const dKey = tk.deadline || tk.date;
+    if (!dKey) return;
+    if (!grouped[dKey]) grouped[dKey] = [];
+    grouped[dKey].push(tk);
+  });
+  Object.keys(grouped).forEach((d) => {
+    grouped[d].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  });
+  return grouped;
+};
+const mergeBuiltInBirthdays = (list) => {
+  const byId = {};
+  DEFAULT_BIRTHDAYS.forEach((b) => {
+    byId[b.id] = b;
+  });
+  (Array.isArray(list) ? list : []).forEach((b) => {
+    if (!b || !b.id) return;
+    // Always keep auto-migrated Henry labels for built-in entries
+    if (b.id === 'b-jk' || b.id === 'b-jkmom' || b.id === 'b-xr') return;
+    byId[b.id] = b;
+  });
+  return Object.values(byId);
+};
+const mergeBuiltInAnniversaries = (list) => {
+  const byId = {};
+  DEFAULT_ANNIVERSARIES.forEach((a) => {
+    byId[a.id] = a;
+  });
+  (Array.isArray(list) ? list : []).forEach((a) => {
+    if (!a || !a.id || a.id === 'a-xr-jk') return;
+    byId[a.id] = a;
+  });
+  return Object.values(byId);
+};
+const favListToMap = (list) => {
+  const map = {};
+  (Array.isArray(list) ? list : []).forEach((k) => {
+    if (k) map[k] = true;
+  });
+  return map;
+};
+
+// Exact "Here I Am" palette from user reference image
+const PALETTE_SWATCHES = ['#F575A6', '#F795C7', '#F9CBE7', '#C4B5E0', '#85AADF', '#447AC4'];
+
+const THEMES = {
+  bluepink: {
+    label: '梦境粉蓝',
+    canvas: 'linear-gradient(135deg, #F9CBE7 0%, #C4B5E0 48%, #85AADF 100%)',
+    headerBg: 'linear-gradient(95deg, #F795C7 0%, #C4B5E0 52%, #85AADF 100%)',
+    card: 'linear-gradient(160deg, rgba(249,203,231,0.92) 0%, rgba(226,216,245,0.94) 55%, rgba(206,223,247,0.94) 100%)',
+    cardSolid: '#E7DCF4',
+    surface: '#DCD0F0',
+    inputBg: '#EFE5F7',
+    dayBg: 'linear-gradient(145deg, #DCE7FA 0%, #E7DDF5 100%)',
+    dayBorder: '#85AADF',
+    weekendBg: 'linear-gradient(145deg, #F9CBE7 0%, #E6CEF2 100%)',
+    weekendBorder: '#F795C7',
+    border: '#C4B5E0',
+    borderAlt: '#85AADF',
+    ink: '#2A1D3D',
+    muted: '#4B3A63',
+    accent: '#F575A6',
+    accentPink: '#F795C7',
+    accentLightPink: '#F9CBE7',
+    accentPurple: '#C4B5E0',
+    accentBlue: '#85AADF',
+    accentDeep: '#447AC4',
+    accentSoft: '#F9CBE7',
+    todayBg: '#F575A6',
+    selectedBorder: '#447AC4',
+    weekdayHeaderBg: '#C4B5E0',
+    weekendHeaderBg: '#F795C7',
+    shadow: '0 12px 28px rgba(68, 122, 196, 0.22), 0 4px 12px rgba(245, 117, 166, 0.20)'
+  },
+  cream: {
+    label: '奶油甜心',
+    canvas: 'linear-gradient(135deg, #F5ECD7 0%, #EFE1C6 100%)',
+    headerBg: 'linear-gradient(95deg, #F5E6C4 0%, #EFE0BE 100%)',
+    card: '#FBF5E8',
+    cardSolid: '#FBF5E8',
+    surface: '#EFE5CF',
+    inputBg: '#F7EFE0',
+    dayBg: '#F7EFE0',
+    dayBorder: '#DFCEAA',
+    weekendBg: '#F5E4D0',
+    weekendBorder: '#E6B89C',
+    border: '#DFD2B6',
+    borderAlt: '#C9B38A',
+    ink: '#2F2A24',
+    muted: '#6B6054',
+    accent: '#FBE38E',
+    accentPink: '#F6C6D2',
+    accentLightPink: '#FCE8EE',
+    accentPurple: '#E5D9C5',
+    accentBlue: '#85AADF',
+    accentDeep: '#447AC4',
+    accentSoft: '#FEF3C7',
+    todayBg: '#2F2A24',
+    selectedBorder: '#8B6A2F',
+    weekdayHeaderBg: '#EADFCA',
+    weekendHeaderBg: '#F2D5C4',
+    shadow: '0 8px 20px rgba(47,42,36,0.08)'
+  },
+  pink: {
+    label: '樱花粉嫩',
+    canvas: 'linear-gradient(135deg, #F9CBE7 0%, #F795C7 100%)',
+    headerBg: 'linear-gradient(95deg, #F575A6 0%, #F9CBE7 100%)',
+    card: '#FDE4F2',
+    cardSolid: '#FDE4F2',
+    surface: '#F9CBE7',
+    inputBg: '#FCEAF4',
+    dayBg: '#FBD8EC',
+    dayBorder: '#F795C7',
+    weekendBg: '#F7C2E1',
+    weekendBorder: '#F575A6',
+    border: '#F795C7',
+    borderAlt: '#F575A6',
+    ink: '#3C1D2E',
+    muted: '#6E3C56',
+    accent: '#F575A6',
+    accentPink: '#F795C7',
+    accentLightPink: '#F9CBE7',
+    accentPurple: '#C4B5E0',
+    accentBlue: '#85AADF',
+    accentDeep: '#447AC4',
+    accentSoft: '#F9CBE7',
+    todayBg: '#447AC4',
+    selectedBorder: '#447AC4',
+    weekdayHeaderBg: '#F7B5D8',
+    weekendHeaderBg: '#F575A6',
+    shadow: '0 10px 24px rgba(245, 117, 166, 0.25)'
+  },
+  sage: {
+    label: '薄荷奶绿',
+    canvas: 'linear-gradient(135deg, #D5ECDF 0%, #BDDCC9 100%)',
+    headerBg: 'linear-gradient(95deg, #BFE2CE 0%, #A9D4BC 100%)',
+    card: '#E6F4EC',
+    cardSolid: '#E6F4EC',
+    surface: '#D5ECDF',
+    inputBg: '#EEF8F2',
+    dayBg: '#DCF0E4',
+    dayBorder: '#97C9AC',
+    weekendBg: '#D4E9E5',
+    weekendBorder: '#79B7AE',
+    border: '#A7D3B9',
+    borderAlt: '#7FB998',
+    ink: '#1F362B',
+    muted: '#4A695A',
+    accent: '#7FB998',
+    accentPink: '#F795C7',
+    accentLightPink: '#F9CBE7',
+    accentPurple: '#C4B5E0',
+    accentBlue: '#85AADF',
+    accentDeep: '#447AC4',
+    accentSoft: '#D5ECDF',
+    todayBg: '#2F6649',
+    selectedBorder: '#2F6649',
+    weekdayHeaderBg: '#C4E3D1',
+    weekendHeaderBg: '#B0D9D2',
+    shadow: '0 10px 22px rgba(47, 102, 73, 0.14)'
+  }
+};
+
+// ============================================================================
+// 4B. KAWAII INLINE SVG CHIBI MASCOTS (XIN RU & HENRY)
+// ============================================================================
+function KawaiiMascotBanner({ animate, alwaysVisible = false }) {
+  return (
+    <div className={`pointer-events-none ${alwaysVisible ? 'flex' : 'hidden sm:flex'} items-end gap-1 ${animate ? 'kawaii-float' : ''}`} aria-hidden="true">
+      {/* Xin Ru Chibi (rose-pink ribbon bow) */}
+      <svg width="56" height="54" viewBox="0 0 64 60" fill="none">
+        <ellipse cx="32" cy="36" rx="22" ry="19" fill="#F9CBE7" stroke="#F575A6" strokeWidth="2.5" />
+        {/* Hair bow */}
+        <ellipse cx="22" cy="14" rx="7" ry="4.5" transform="rotate(-18 22 14)" fill="#F575A6" />
+        <ellipse cx="42" cy="14" rx="7" ry="4.5" transform="rotate(18 42 14)" fill="#F575A6" />
+        <circle cx="32" cy="15" r="4" fill="#F795C7" stroke="#F575A6" strokeWidth="1.5" />
+        {/* Eyes & cheeks */}
+        <circle cx="24" cy="34" r="3" fill="#2A1D3D" />
+        <circle cx="25" cy="33" r="1" fill="#fff" />
+        <path d="M38 34 Q40 31 42 34" stroke="#2A1D3D" strokeWidth="2.5" strokeLinecap="round" />
+        <ellipse cx="18" cy="40" rx="4.5" ry="2.6" fill="#F575A6" opacity="0.55" />
+        <ellipse cx="46" cy="40" rx="4.5" ry="2.6" fill="#F575A6" opacity="0.55" />
+        <path d="M29 41 Q32 44 35 41" stroke="#B62D68" strokeWidth="2" strokeLinecap="round" />
+      </svg>
+      {/* Floating tiny heart */}
+      <svg width="20" height="20" viewBox="0 0 24 24" className={`mb-6 ${animate ? 'animate-pulse' : ''}`}>
+        <path d="M12 21s-7-4.5-9.5-8.5C.5 9 2.5 5 6.5 5c2.2 0 3.8 1.2 5.5 3 1.7-1.8 3.3-3 5.5-3 4 0 6 4 4 7.5C19 16.5 12 21 12 21z" fill="#F575A6" stroke="#FFFFFF" strokeWidth="1.5" />
+      </svg>
+      {/* Henry (俊康) Chibi (cornflower & periwinkle beanie cap) */}
+      <svg width="56" height="54" viewBox="0 0 64 60" fill="none">
+        <ellipse cx="32" cy="36" rx="22" ry="19" fill="#DCE7FA" stroke="#447AC4" strokeWidth="2.5" />
+        {/* Blue beanie */}
+        <path d="M12 26 C12 10, 52 10, 52 26 Z" fill="#447AC4" />
+        <rect x="10" y="23" width="44" height="7" rx="3.5" fill="#85AADF" />
+        <circle cx="32" cy="10" r="4" fill="#F795C7" />
+        {/* Eyes & cheeks */}
+        <circle cx="24" cy="36" r="3" fill="#2A1D3D" />
+        <circle cx="25" cy="35" r="1" fill="#fff" />
+        <circle cx="40" cy="36" r="3" fill="#2A1D3D" />
+        <circle cx="41" cy="35" r="1" fill="#fff" />
+        <ellipse cx="18" cy="42" rx="4.5" ry="2.6" fill="#85AADF" opacity="0.7" />
+        <ellipse cx="46" cy="42" rx="4.5" ry="2.6" fill="#85AADF" opacity="0.7" />
+        <path d="M29 43 Q32 46 35 43" stroke="#2D5DA1" strokeWidth="2" strokeLinecap="round" />
+      </svg>
+    </div>
+  );
+}
+
+// ============================================================================
+// 5. CELEBRATION OVERLAY COMPONENT (BIRTHDAY & ANNIVERSARY)
+// ============================================================================
+function CelebrationOverlay({ type, names, dateLabel, animationsEnabled, onClose, onReplay, t }) {
+  const [burstKey, setBurstKey] = useState(0);
+  const prefersReduced = useMemo(
+    () => typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+    []
+  );
+  const shouldAnimate = animationsEnabled && !prefersReduced;
+
+  const confettiPieces = useMemo(() => {
+    const colors = ['#F575A6', '#F795C7', '#F9CBE7', '#C4B5E0', '#85AADF', '#447AC4', '#FDE68A'];
+    return Array.from({ length: 44 }, (_, i) => ({
+      id: i,
+      left: (i * 2.3) % 100,
+      delay: (i % 9) * 0.12,
+      dur: 2.6 + (i % 5) * 0.35,
+      color: colors[i % colors.length],
+      size: 6 + (i % 6)
+    }));
+  }, [burstKey]);
+
+  const balloons = useMemo(() => {
+    const colors = ['#F575A6', '#F795C7', '#F9CBE7', '#C4B5E0', '#85AADF', '#447AC4'];
+    return Array.from({ length: 10 }, (_, i) => ({
+      id: i,
+      left: 8 + i * 9,
+      delay: (i % 4) * 0.25,
+      color: colors[i % colors.length]
+    }));
+  }, [burstKey]);
+
+  const hearts = useMemo(
+    () =>
+      Array.from({ length: 24 }, (_, i) => ({
+        id: i,
+        left: 5 + (i * 4.1) % 90,
+        delay: (i % 6) * 0.22,
+        size: 16 + (i % 4) * 6
+      })),
+    [burstKey]
+  );
+
+  const handleReplay = () => {
+    setBurstKey((k) => k + 1);
+    onReplay && onReplay();
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style={{ backgroundColor: 'rgba(47,42,36,0.38)', backdropFilter: 'blur(6px)' }}
+      onClick={onClose}
+    >
+      {/* Animated Background Particles */}
+      {shouldAnimate && type === 'birthday' && (
+        <div key={`b-${burstKey}`} className="pointer-events-none absolute inset-0 overflow-hidden">
+          {confettiPieces.map((c) => (
+            <div
+              key={c.id}
+              className="cal-confetti"
+              style={{
+                left: `${c.left}%`,
+                width: `${c.size}px`,
+                height: `${c.size * 1.6}px`,
+                backgroundColor: c.color,
+                animationDelay: `${c.delay}s`,
+                animationDuration: `${c.dur}s`
+              }}
+            />
+          ))}
+          {balloons.map((b) => (
+            <div
+              key={b.id}
+              className="cal-balloon"
+              style={{
+                left: `${b.left}%`,
+                animationDelay: `${b.delay}s`
+              }}
+            >
+              <svg width="36" height="52" viewBox="0 0 36 52" fill="none">
+                <ellipse cx="18" cy="18" rx="15" ry="17" fill={b.color} opacity="0.9" />
+                <ellipse cx="13" cy="12" rx="3" ry="5" fill="#fff" opacity="0.45" />
+                <path d="M18 35 C15 41, 21 44, 18 52" stroke={b.color} strokeWidth="1.5" />
+              </svg>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {shouldAnimate && type === 'anniversary' && (
+        <div key={`a-${burstKey}`} className="pointer-events-none absolute inset-0 overflow-hidden">
+          {hearts.map((h) => (
+            <div
+              key={h.id}
+              className="cal-heart-float"
+              style={{
+                left: `${h.left}%`,
+                animationDelay: `${h.delay}s`,
+                fontSize: `${h.size}px`
+              }}
+            >
+              ❤️
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Card */}
+      <div
+        className={`relative w-full max-w-md rounded-3xl p-7 text-center shadow-2xl border ${shouldAnimate ? 'cal-pop-in' : ''}`}
+        style={{
+          backgroundColor: type === 'anniversary' ? '#FFF7F9' : '#FFFDF8',
+          borderColor: type === 'anniversary' ? '#F6C6D2' : '#FBE38E'
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <button
+          onClick={onClose}
+          className="absolute right-4 top-4 rounded-full p-2 transition hover:bg-black/5"
+          aria-label="Close"
+        >
+          <X size={18} />
+        </button>
+
+        {type === 'birthday' ? (
+          <>
+            <div className="mx-auto mb-3 flex justify-center">
+              <svg width="108" height="108" viewBox="0 0 120 120" fill="none">
+                <rect x="24" y="66" width="72" height="32" rx="10" fill="#F6C6D2" />
+                <rect x="34" y="46" width="52" height="24" rx="8" fill="#FBE38E" />
+                <path d="M24 72 C34 80, 44 64, 54 72 C64 80, 74 64, 84 72 C90 77, 94 72, 96 72" stroke="#FFFDF8" strokeWidth="5" strokeLinecap="round" />
+                <rect x="46" y="30" width="6" height="16" rx="3" fill="#5B9BD5" />
+                <rect x="57" y="26" width="6" height="20" rx="3" fill="#E17C96" />
+                <rect x="68" y="30" width="6" height="16" rx="3" fill="#638E66" />
+                <ellipse className={shouldAnimate ? 'cal-flame' : ''} cx="49" cy="24" rx="4" ry="6" fill="#F59E0B" />
+                <ellipse className={shouldAnimate ? 'cal-flame' : ''} cx="60" cy="20" rx="4" ry="6" fill="#F59E0B" />
+                <ellipse className={shouldAnimate ? 'cal-flame' : ''} cx="71" cy="24" rx="4" ry="6" fill="#F59E0B" />
+                <rect x="18" y="96" width="84" height="6" rx="3" fill="#E7DFCF" />
+              </svg>
+            </div>
+            <div className="mb-1 text-xs font-semibold uppercase tracking-widest" style={{ color: '#E17C96' }}>
+              {dateLabel}
+            </div>
+            <h2 className="mb-2 text-2xl font-bold" style={{ fontFamily: "'Cormorant Garamond', 'Noto Sans SC', serif", color: '#2F2A24' }}>
+              {names.length > 1 ? `Happy Birthday, ${names.join(' & ')}! 🎂` : `Happy Birthday, ${names[0]}! 🎂`}
+            </h2>
+            <p className="mb-6 text-sm" style={{ color: '#7B7267' }}>
+              Wishing you endless joy, warm smiles, and beautiful memories all year round.
+            </p>
+          </>
+        ) : (
+          <>
+            <div className="mx-auto mb-3 flex h-20 w-20 items-center justify-center rounded-full" style={{ backgroundColor: '#FCE8EE' }}>
+              <Heart size={42} fill="#E17C96" color="#E17C96" className={shouldAnimate ? 'animate-pulse' : ''} />
+            </div>
+            <div className="mb-1 text-xs font-semibold uppercase tracking-widest" style={{ color: '#D84987' }}>
+              {dateLabel}
+            </div>
+            <h2 className="mb-2 text-2xl font-bold" style={{ fontFamily: "'Fredoka', 'Noto Sans SC', sans-serif", color: '#423751' }}>
+              Happy Anniversary, 欣茹 &amp; 俊康 (Henry) ❤️
+            </h2>
+            <p className="mb-6 text-sm leading-relaxed" style={{ color: '#6E6380' }}>
+              Every date tells a story — thank you for making every chapter warmer and brighter together.
+            </p>
+          </>
+        )}
+
+        <div className="flex items-center justify-center gap-3">
+          <button
+            onClick={handleReplay}
+            className="inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-sm font-semibold shadow-sm transition hover:opacity-90"
+            style={{ backgroundColor: type === 'anniversary' ? '#F6C6D2' : '#FBE38E', color: '#2F2A24' }}
+          >
+            <RotateCcw size={15} />
+            {t.replay}
+          </button>
+          <button
+            onClick={onClose}
+            className="rounded-full border px-5 py-2.5 text-sm font-medium transition hover:bg-black/5"
+            style={{ borderColor: '#E7DFCF', color: '#2F2A24' }}
+          >
+            {t.close}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// 6. MAIN APPLICATION COMPONENT
+// ============================================================================
+export default function App() {
+  const realTodayKey = useMemo(() => getRealTodayKey(), []);
+  const initialSelectedKey = realTodayKey.startsWith('2027-') ? realTodayKey : '2027-01-01';
+  const initialMonth = parseKey(initialSelectedKey).m;
+  const initialUrlRoom = useMemo(() => getInitialRoomFromUrl(), []);
+
+  // Cloud Sync State
+  const [user, setUser] = useState(null);
+  const [syncMode, setSyncMode] = useState(initialUrlRoom ? 'room' : 'account'); // 'account' | 'room'
+  const [syncRoomCode, setSyncRoomCode] = useState(initialUrlRoom);
+  const [syncStatus, setSyncStatus] = useState(auth && db ? 'connecting' : 'offline'); // connecting | syncing | synced | error | offline
+  const [syncError, setSyncError] = useState('');
+  const [lastSyncTime, setLastSyncTime] = useState('');
+  const [showSyncModal, setShowSyncModal] = useState(false);
+  const [roomInput, setRoomInput] = useState(initialUrlRoom);
+  const [mergeOnSwitch, setMergeOnSwitch] = useState(true);
+  const [syncRefreshTick, setSyncRefreshTick] = useState(0);
+  const docExistsRef = useRef(false);
+  const pendingMergeRef = useRef(null);
+
+  // Preferences (synced via cloud)
+  const [lang, setLang] = useState('zh');
+  const [themeKey, setThemeKey] = useState('bluepink');
+  const [selectedState, setSelectedState] = useState('Selangor');
+  const [schoolGroup, setSchoolGroup] = useState('B');
+  const [animationsEnabled, setAnimationsEnabled] = useState(true);
+
+  // Navigation & UI
+  const [currentMonth, setCurrentMonth] = useState(initialMonth); // 1..12
+  const [selectedDate, setSelectedDate] = useState(initialSelectedKey);
+  const [viewMode, setViewMode] = useState('month'); // month | week | agenda | year
+  const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
+  const [mobileHeaderOpen, setMobileHeaderOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [categoryFilters, setCategoryFilters] = useState({
+    birthday: true,
+    anniversary: true,
+    school: true,
+    public: true,
+    event: true,
+    task: true
+  });
+  const [showSettings, setShowSettings] = useState(false);
+  const [showReminders, setShowReminders] = useState(false);
+  const [quickAddTab, setQuickAddTab] = useState(null); // null | 'event' | 'birthday'
+  const [celebration, setCelebration] = useState(null); // null | { type, names, dateLabel }
+  const [importPending, setImportPending] = useState(null);
+  const [toast, setToast] = useState(null);
+  const [notifStatus, setNotifStatus] = useState(
+    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
+  );
+
+  // User Data (real-time synced across devices via cloud)
+  const [birthdays, setBirthdays] = useState(DEFAULT_BIRTHDAYS);
+  const [anniversaries, setAnniversaries] = useState(DEFAULT_ANNIVERSARIES);
+  const [notes, setNotes] = useState({}); // { [dateKey]: [{id, date, text, updatedAt}] }
+  const [tasks, setTasks] = useState({}); // { [dateKey]: [{id, date, title, completed, priority, deadline, time, reminder, createdAt}] }
+  const [events, setEvents] = useState([]); // [{id, title, date, allDay, startTime, endTime, location, description, category, reminder}]
+  const [favourites, setFavourites] = useState(['2027-01-01', '2027-12-10']);
+  const [dismissedReminders, setDismissedReminders] = useState([]);
+
+  // Keep latest preferences in a ref to avoid stale closures on rapid toggles
+  const prefsRef = useRef({
+    lang,
+    themeKey,
+    selectedState,
+    schoolGroup,
+    animationsEnabled,
+    categoryFilters
+  });
+  useEffect(() => {
+    prefsRef.current = { lang, themeKey, selectedState, schoolGroup, animationsEnabled, categoryFilters };
+  }, [lang, themeKey, selectedState, schoolGroup, animationsEnabled, categoryFilters]);
+  // Inline Date Panel Input States
+  const [noteInput, setNoteInput] = useState('');
+  const [editingNoteId, setEditingNoteId] = useState(null);
+  const [taskInput, setTaskInput] = useState('');
+  const [taskPriority, setTaskPriority] = useState('medium');
+  const [taskTime, setTaskTime] = useState('');
+  const [taskFilter, setTaskFilter] = useState('all'); // all | pending | completed
+  const [autoSaveStamp, setAutoSaveStamp] = useState('');
+
+  // Quick Add Modal States
+  const [evForm, setEvForm] = useState({
+    id: null,
+    title: '',
+    date: initialSelectedKey,
+    allDay: false,
+    startTime: '09:00',
+    endTime: '10:00',
+    location: '',
+    description: '',
+    category: 'personal',
+    reminder: '1'
+  });
+  const [bdayForm, setBdayForm] = useState({ name: '', mmdd: '06-15' });
+  const fileInputRef = useRef(null);
+
+  const t = I18N[lang];
+  const theme = THEMES[themeKey] || THEMES.bluepink;
+
+  const showToast = useCallback((msg) => {
+    setToast(msg);
+    setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  // STEP 1: Authenticate FIRST before any cloud data reads/writes
+  useEffect(() => {
+    if (!auth) {
+      setSyncStatus('offline');
+      return;
+    }
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error('Auth error:', err);
+        setSyncStatus('error');
+        setSyncError(err?.message || 'Auth failed');
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // Resolve current Firestore document path (strictly following /artifacts/{appId}/...)
+  const getSyncDocRef = useCallback(
+    (mode = syncMode, room = syncRoomCode, activeUser = user) => {
+      if (!db || !activeUser) return null;
+      if (mode === 'room' && room && room.length >= 4) {
+        return doc(db, 'artifacts', appId, 'public', 'data', 'calendarRooms', room);
+      }
+      return doc(db, 'artifacts', appId, 'users', activeUser.uid, 'calendarData', 'main');
+    },
+    [syncMode, syncRoomCode, user]
+  );
+
+  // STEP 2: Subscribe to real-time cloud updates once authenticated
+  useEffect(() => {
+    if (!user || !db) return;
+    const docRef =
+      syncMode === 'room' && syncRoomCode && syncRoomCode.length >= 4
+        ? doc(db, 'artifacts', appId, 'public', 'data', 'calendarRooms', syncRoomCode)
+        : doc(db, 'artifacts', appId, 'users', user.uid, 'calendarData', 'main');
+
+    setSyncStatus('connecting');
+    setSyncError('');
+    docExistsRef.current = false;
+
+    const unsubscribe = onSnapshot(
+      docRef,
+      async (snap) => {
+        if (snap.exists()) {
+          docExistsRef.current = true;
+          const data = snap.data() || {};
+
+          // If switching to a room with merge enabled, upload local records safely once
+          if (pendingMergeRef.current) {
+            const pending = pendingMergeRef.current;
+            pendingMergeRef.current = null;
+            try {
+              const mergedPayload = {
+                notesById: { ...pending.notesById, ...(data.notesById || {}) },
+                tasksById: { ...pending.tasksById, ...(data.tasksById || {}) },
+                eventsById: { ...pending.eventsById, ...(data.eventsById || {}) },
+                birthdaysById: { ...pending.birthdaysById, ...(data.birthdaysById || {}) },
+                anniversariesById: { ...listToIdMap(DEFAULT_ANNIVERSARIES), ...(data.anniversariesById || {}) },
+                favouritesByDate: { ...pending.favouritesByDate, ...(data.favouritesByDate || {}) },
+                dismissedRemindersById: { ...pending.dismissedRemindersById, ...(data.dismissedRemindersById || {}) },
+                updatedAt: Date.now()
+              };
+              await setDoc(docRef, mergedPayload, { merge: true });
+            } catch (err) {
+              console.error('Merge upload error:', err);
+            }
+          }
+
+          setNotes(mapToNotesByDate(data.notesById));
+          setTasks(mapToTasksByDate(data.tasksById));
+          setEvents(Object.values(data.eventsById || {}).sort((a, b) => (a.date || '').localeCompare(b.date || '')));
+          setBirthdays(mergeBuiltInBirthdays(Object.values(data.birthdaysById || {})));
+          setAnniversaries(mergeBuiltInAnniversaries(Object.values(data.anniversariesById || {})));
+          setFavourites(Object.keys(data.favouritesByDate || {}));
+          setDismissedReminders(Object.keys(data.dismissedRemindersById || {}));
+
+          if (data.prefs && typeof data.prefs === 'object') {
+            if (data.prefs.lang && I18N[data.prefs.lang]) setLang(data.prefs.lang);
+            if (data.prefs.themeKey && THEMES[data.prefs.themeKey]) setThemeKey(data.prefs.themeKey);
+            if (data.prefs.selectedState) setSelectedState(data.prefs.selectedState);
+            if (data.prefs.schoolGroup) setSchoolGroup(data.prefs.schoolGroup);
+            if (typeof data.prefs.animationsEnabled === 'boolean') setAnimationsEnabled(data.prefs.animationsEnabled);
+            if (data.prefs.categoryFilters) {
+              setCategoryFilters((prev) => ({ ...prev, ...data.prefs.categoryFilters }));
+            }
+          }
+        } else {
+          docExistsRef.current = false;
+          if (pendingMergeRef.current) {
+            const pending = pendingMergeRef.current;
+            pendingMergeRef.current = null;
+            try {
+              await setDoc(
+                docRef,
+                {
+                  ...pending,
+                  anniversariesById: listToIdMap(DEFAULT_ANNIVERSARIES),
+                  prefs: prefsRef.current,
+                  createdAt: Date.now(),
+                  updatedAt: Date.now()
+                },
+                { merge: true }
+              );
+              docExistsRef.current = true;
+            } catch (err) {
+              console.error('Seed room error:', err);
+            }
+          } else {
+            // Reset cleanly to defaults for a brand-new empty calendar/room
+            setNotes({});
+            setTasks({});
+            setEvents([]);
+            setBirthdays(DEFAULT_BIRTHDAYS);
+            setAnniversaries(DEFAULT_ANNIVERSARIES);
+            setFavourites(['2027-01-01', '2027-12-10']);
+            setDismissedReminders([]);
+          }
+        }
+
+        const stamp = formatNowTime();
+        setLastSyncTime(stamp);
+        setAutoSaveStamp(stamp.slice(0, 5));
+        setSyncStatus('synced');
+      },
+      (err) => {
+        console.error('Cloud snapshot error:', err);
+        setSyncStatus('error');
+        setSyncError(err?.message || 'Permission or network error');
+      }
+    );
+
+    return () => unsubscribe();
+  }, [user, syncMode, syncRoomCode, syncRefreshTick]);
+
+  // Granular Cloud Write Helpers (conflict-free across devices)
+  const saveMapEntry = useCallback(
+    async (mapName, entryId, value) => {
+      const docRef = getSyncDocRef();
+      if (!docRef) return;
+      setSyncStatus('syncing');
+      try {
+        await setDoc(
+          docRef,
+          {
+            [mapName]: { [entryId]: value },
+            updatedAt: Date.now()
+          },
+          { merge: true }
+        );
+        docExistsRef.current = true;
+        const stamp = formatNowTime();
+        setLastSyncTime(stamp);
+        setAutoSaveStamp(stamp.slice(0, 5));
+        setSyncStatus('synced');
+        setSyncError('');
+      } catch (err) {
+        console.error('Cloud save error:', err);
+        setSyncStatus('error');
+        setSyncError(err?.message || 'Save failed');
+        showToast(lang === 'zh' ? '云端保存失败，请检查网络' : 'Cloud save failed');
+      }
+    },
+    [getSyncDocRef, lang, showToast]
+  );
+
+  const removeMapEntry = useCallback(
+    async (mapName, entryId) => {
+      const docRef = getSyncDocRef();
+      if (!docRef || !docExistsRef.current) return;
+      setSyncStatus('syncing');
+      try {
+        await updateDoc(docRef, {
+          [`${mapName}.${entryId}`]: deleteField(),
+          updatedAt: Date.now()
+        });
+        const stamp = formatNowTime();
+        setLastSyncTime(stamp);
+        setAutoSaveStamp(stamp.slice(0, 5));
+        setSyncStatus('synced');
+        setSyncError('');
+      } catch (err) {
+        console.error('Cloud delete error:', err);
+        setSyncStatus('error');
+        setSyncError(err?.message || 'Delete failed');
+        showToast(lang === 'zh' ? '云端删除失败，请检查网络' : 'Cloud delete failed');
+      }
+    },
+    [getSyncDocRef, lang, showToast]
+  );
+
+  const updatePrefs = useCallback(
+    async (partial) => {
+      const nextPrefs = { ...prefsRef.current, ...partial };
+      prefsRef.current = nextPrefs;
+      const docRef = getSyncDocRef();
+      if (!docRef) return;
+      setSyncStatus('syncing');
+      try {
+        await setDoc(docRef, { prefs: nextPrefs, updatedAt: Date.now() }, { merge: true });
+        docExistsRef.current = true;
+        const stamp = formatNowTime();
+        setLastSyncTime(stamp);
+        setAutoSaveStamp(stamp.slice(0, 5));
+        setSyncStatus('synced');
+        setSyncError('');
+      } catch (err) {
+        console.error('Prefs sync error:', err);
+        setSyncStatus('error');
+        setSyncError(err?.message || 'Prefs save failed');
+      }
+    },
+    [getSyncDocRef]
+  );
+
+  // Sync Room Actions
+  const buildLocalSnapshotPayload = () => ({
+    notesById: notesByDateToMap(notes),
+    tasksById: tasksByDateToMap(tasks),
+    eventsById: listToIdMap(events),
+    birthdaysById: listToIdMap(birthdays),
+    favouritesByDate: favListToMap(favourites),
+    dismissedRemindersById: favListToMap(dismissedReminders)
+  });
+
+  const handleConnectRoom = (e) => {
+    e.preventDefault();
+    const clean = sanitizeRoomCode(roomInput);
+    if (clean.length < 4) {
+      showToast(t.syncCodeError);
+      return;
+    }
+    if (mergeOnSwitch) {
+      pendingMergeRef.current = buildLocalSnapshotPayload();
+    } else {
+      pendingMergeRef.current = null;
+    }
+    setRoomInput(clean);
+    setSyncRoomCode(clean);
+    setSyncMode('room');
+    showToast(lang === 'zh' ? `已切换至同步口令：${clean}` : `Connected to sync code: ${clean}`);
+  };
+
+  const handleSwitchToAccount = () => {
+    pendingMergeRef.current = null;
+    setSyncMode('account');
+    showToast(lang === 'zh' ? '已切回专属账号同步' : 'Switched to Private Account Sync');
+  };
+
+  const handleCopyText = async (text, successMsg) => {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast(successMsg);
+        return;
+      }
+    } catch {
+      // Fallback below for sandboxed frames
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      showToast(successMsg);
+    } catch {
+      showToast(text);
+    }
+  };
+
+  const getPersonName = useCallback(
+    (b) => (lang === 'zh' ? b.nameZh : lang === 'ms' ? b.nameMs : b.nameEn) || b.nameZh || b.nameEn,
+    [lang]
+  );
+
+  // State selector changes school group automatically & syncs
+  const handleStateChange = (newState) => {
+    setSelectedState(newState);
+    const meta = ALL_STATES.find((s) => s.name === newState);
+    const group = meta?.group || 'B';
+    setSchoolGroup(group);
+    updatePrefs({ selectedState: newState, schoolGroup: group });
+    showToast(`${newState} · Kumpulan ${group}`);
+  };
+
+  const handleLangChange = (code) => {
+    setLang(code);
+    updatePrefs({ lang: code });
+  };
+
+  const handleThemeChange = (k) => {
+    setThemeKey(k);
+    updatePrefs({ themeKey: k });
+  };
+
+  const handleToggleAnimations = (checked) => {
+    setAnimationsEnabled(checked);
+    updatePrefs({ animationsEnabled: checked });
+  };
+
+  const handleToggleCategoryFilter = (key) => {
+    const next = { ...categoryFilters, [key]: !categoryFilters[key] };
+    setCategoryFilters(next);
+    updatePrefs({ categoryFilters: next });
+  };
+
+  // Date click handler (opens panel + triggers celebration on birthdays/anniversary)
+  const handleDateClick = (dateKey, triggerCelebrate = true) => {
+    if (dateKey !== selectedDate) {
+      setEditingNoteId(null);
+      setNoteInput('');
+    }
+    setSelectedDate(dateKey);
+    const { m } = parseKey(dateKey);
+    setCurrentMonth(m);
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      setMobileSheetOpen(true);
+    }
+    if (triggerCelebrate) {
+      const mmdd = dateKey.slice(5);
+      const dayBdays = birthdays.filter((b) => b.mmdd === mmdd);
+      const dayAnnivs = anniversaries.filter((a) => a.mmdd === mmdd);
+      if (dayAnnivs.length > 0) {
+        setCelebration({
+          type: 'anniversary',
+          names: [lang === 'zh' ? dayAnnivs[0].titleZh : lang === 'ms' ? dayAnnivs[0].titleMs : dayAnnivs[0].titleEn],
+          dateLabel: formatReadableDate(dateKey)
+        });
+      } else if (dayBdays.length > 0) {
+        setCelebration({
+          type: 'birthday',
+          names: dayBdays.map((b) => getPersonName(b)),
+          dateLabel: formatReadableDate(dateKey)
+        });
+      }
+    }
+  };
+
+  const formatReadableDate = (key) => {
+    const { y, m, d } = parseKey(key);
+    const wd = getWeekdayMon0(y, m, d);
+    if (lang === 'zh') return `${y}年${m}月${d}日 · ${t.weekdaysFull[wd]}`;
+    return `${t.weekdaysFull[wd]}, ${d} ${t.months[m - 1]} ${y}`;
+  };
+
+  const handleTodayClick = () => {
+    if (realTodayKey.startsWith('2027-')) {
+      setSelectedDate(realTodayKey);
+      setCurrentMonth(parseKey(realTodayKey).m);
+      setViewMode('month');
+    } else {
+      setSelectedDate('2027-01-01');
+      setCurrentMonth(1);
+      setViewMode('month');
+      showToast(
+        lang === 'zh'
+          ? `现实今天是 ${realTodayKey}，已为您跳转至 2027-01-01`
+          : lang === 'ms'
+          ? `Hari ini ialah ${realTodayKey}. Melompat ke 2027-01-01.`
+          : `Today is ${realTodayKey}. Showing Jan 1, 2027.`
+      );
+    }
+  };
+
+  const toggleFavourite = (dateKey) => {
+    const exists = favourites.includes(dateKey);
+    setFavourites((prev) => (exists ? prev.filter((k) => k !== dateKey) : [...prev, dateKey]));
+    if (exists) {
+      removeMapEntry('favouritesByDate', dateKey);
+    } else {
+      saveMapEntry('favouritesByDate', dateKey, true);
+    }
+  };
+
+  // Notes CRUD (optimistic local + real-time cloud sync)
+  const handleSaveNote = () => {
+    const text = noteInput.trim();
+    if (!text) return;
+    const noteId = editingNoteId || `n-${Date.now()}-${rand4()}`;
+    const noteObj = { id: noteId, date: selectedDate, text, updatedAt: Date.now() };
+    setNotes((prev) => {
+      const list = prev[selectedDate] || [];
+      if (editingNoteId) {
+        return { ...prev, [selectedDate]: list.map((n) => (n.id === editingNoteId ? noteObj : n)) };
+      }
+      return { ...prev, [selectedDate]: [noteObj, ...list] };
+    });
+    saveMapEntry('notesById', noteId, noteObj);
+    setNoteInput('');
+    setEditingNoteId(null);
+  };
+  const handleDeleteNote = (dateKey, id) => {
+    setNotes((prev) => ({ ...prev, [dateKey]: (prev[dateKey] || []).filter((n) => n.id !== id) }));
+    removeMapEntry('notesById', id);
+  };
+
+  // Tasks CRUD (optimistic local + real-time cloud sync)
+  const handleAddTask = () => {
+    const title = taskInput.trim();
+    if (!title) return;
+    const newTask = {
+      id: `t-${Date.now()}-${rand4()}`,
+      date: selectedDate,
+      title,
+      completed: false,
+      priority: taskPriority,
+      deadline: selectedDate,
+      time: taskTime,
+      reminder: '0',
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    };
+    setTasks((prev) => ({ ...prev, [selectedDate]: [...(prev[selectedDate] || []), newTask] }));
+    saveMapEntry('tasksById', newTask.id, newTask);
+    setTaskInput('');
+    setTaskTime('');
+  };
+  const toggleTask = (dateKey, id) => {
+    const current = (tasks[dateKey] || []).find((tk) => tk.id === id);
+    if (!current) return;
+    const updated = { ...current, completed: !current.completed, updatedAt: Date.now() };
+    setTasks((prev) => ({
+      ...prev,
+      [dateKey]: (prev[dateKey] || []).map((tk) => (tk.id === id ? updated : tk))
+    }));
+    saveMapEntry('tasksById', id, updated);
+  };
+  const deleteTask = (dateKey, id) => {
+    setTasks((prev) => ({ ...prev, [dateKey]: (prev[dateKey] || []).filter((tk) => tk.id !== id) }));
+    removeMapEntry('tasksById', id);
+  };
+
+  // Events CRUD (optimistic local + real-time cloud sync)
+  const handleSaveEvent = (e) => {
+    e.preventDefault();
+    if (!evForm.title.trim()) return;
+    const evId = evForm.id || `ev-${Date.now()}-${rand4()}`;
+    const evObj = { ...evForm, id: evId, updatedAt: Date.now() };
+    if (evForm.id) {
+      setEvents((prev) => prev.map((ev) => (ev.id === evForm.id ? evObj : ev)));
+      showToast(lang === 'zh' ? '日程已更新并同步' : 'Event updated & synced');
+    } else {
+      setEvents((prev) => [...prev, evObj]);
+      showToast(lang === 'zh' ? '已添加并同步新日程' : 'Event added & synced');
+    }
+    saveMapEntry('eventsById', evId, evObj);
+    setQuickAddTab(null);
+    setEvForm({ id: null, title: '', date: selectedDate, allDay: false, startTime: '09:00', endTime: '10:00', location: '', description: '', category: 'personal', reminder: '1' });
+  };
+  const handleDeleteEvent = (id) => {
+    setEvents((prev) => prev.filter((x) => x.id !== id));
+    removeMapEntry('eventsById', id);
+  };
+
+  const handleAddBirthday = (e) => {
+    e.preventDefault();
+    if (!bdayForm.name.trim() || !bdayForm.mmdd) return;
+    const newB = {
+      id: `b-${Date.now()}-${rand4()}`,
+      mmdd: bdayForm.mmdd,
+      nameZh: bdayForm.name.trim(),
+      nameMs: bdayForm.name.trim(),
+      nameEn: bdayForm.name.trim(),
+      builtIn: false
+    };
+    setBirthdays((prev) => [...prev, newB]);
+    saveMapEntry('birthdaysById', newB.id, newB);
+    setBdayForm({ name: '', mmdd: '06-15' });
+    setQuickAddTab(null);
+    showToast(lang === 'zh' ? '已添加并同步生日提醒' : 'Birthday added & synced');
+  };
+  const handleDeleteBirthday = (id) => {
+    setBirthdays((prev) => prev.filter((x) => x.id !== id));
+    removeMapEntry('birthdaysById', id);
+  };
+
+  const handleDismissReminder = (id) => {
+    setDismissedReminders((prev) => (prev.includes(id) ? prev : [...prev, id]));
+    saveMapEntry('dismissedRemindersById', id, true);
+  };
+  const applyImport = async (mode) => {
+    if (!importPending) return;
+    const docRef = getSyncDocRef();
+    let nextBirthdays = birthdays;
+    let nextAnnivs = anniversaries;
+    let nextNotes = notes;
+    let nextTasks = tasks;
+    let nextEvents = events;
+    let nextFavs = favourites;
+
+    if (mode === 'replace') {
+      if (importPending.birthdays) nextBirthdays = mergeBuiltInBirthdays(importPending.birthdays);
+      if (importPending.anniversaries) nextAnnivs = mergeBuiltInAnniversaries(importPending.anniversaries);
+      if (importPending.notes) nextNotes = importPending.notes;
+      if (importPending.tasks) nextTasks = importPending.tasks;
+      if (importPending.events) nextEvents = importPending.events;
+      if (importPending.favourites) nextFavs = importPending.favourites;
+    } else {
+      // Safe Merge
+      if (importPending.birthdays) {
+        const ids = new Set(birthdays.map((x) => x.id));
+        nextBirthdays = [...birthdays, ...importPending.birthdays.filter((x) => !ids.has(x.id))];
+      }
+      if (importPending.notes) {
+        nextNotes = { ...notes };
+        for (const [k, list] of Object.entries(importPending.notes)) {
+          const existIds = new Set((nextNotes[k] || []).map((n) => n.id));
+          nextNotes[k] = [...(nextNotes[k] || []), ...list.filter((n) => !existIds.has(n.id))];
+        }
+      }
+      if (importPending.tasks) {
+        nextTasks = { ...tasks };
+        for (const [k, list] of Object.entries(importPending.tasks)) {
+          const existIds = new Set((nextTasks[k] || []).map((n) => n.id));
+          nextTasks[k] = [...(nextTasks[k] || []), ...list.filter((n) => !existIds.has(n.id))];
+        }
+      }
+      if (importPending.events) {
+        const ids = new Set(events.map((x) => x.id));
+        nextEvents = [...events, ...importPending.events.filter((x) => !ids.has(x.id))];
+      }
+      if (importPending.favourites) {
+        nextFavs = Array.from(new Set([...favourites, ...importPending.favourites]));
+      }
+    }
+
+    setBirthdays(nextBirthdays);
+    setAnniversaries(nextAnnivs);
+    setNotes(nextNotes);
+    setTasks(nextTasks);
+    setEvents(nextEvents);
+    setFavourites(nextFavs);
+
+    if (docRef) {
+      setSyncStatus('syncing');
+      try {
+        await setDoc(
+          docRef,
+          {
+            prefs: prefsRef.current,
+            notesById: notesByDateToMap(nextNotes),
+            tasksById: tasksByDateToMap(nextTasks),
+            eventsById: listToIdMap(nextEvents),
+            birthdaysById: listToIdMap(nextBirthdays),
+            anniversariesById: listToIdMap(nextAnnivs),
+            favouritesByDate: favListToMap(nextFavs),
+            dismissedRemindersById: favListToMap(mode === 'replace' ? [] : dismissedReminders),
+            updatedAt: Date.now()
+          },
+          { merge: mode !== 'replace' }
+        );
+        docExistsRef.current = true;
+        setSyncStatus('synced');
+        setLastSyncTime(formatNowTime());
+      } catch (err) {
+        console.error('Import cloud sync error:', err);
+        setSyncStatus('error');
+        setSyncError(err?.message || 'Import sync failed');
+      }
+    }
+
+    setImportPending(null);
+    showToast(lang === 'zh' ? '备份导入并已同步至云端！' : 'Backup imported & synced!');
+  };
+
+  // Export JSON
+  const handleExportJSON = () => {
+    const payload = {
+      app: 'MY LIFE CALENDAR 2027',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      data: { lang, themeKey, selectedState, schoolGroup, animationsEnabled, birthdays, anniversaries, notes, tasks, events, favourites }
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `my-life-calendar-2027-backup.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(lang === 'zh' ? 'JSON 备份已导出' : 'Backup exported');
+  };
+
+  // Import JSON with Confirmation Modal
+  const handleImportFile = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result));
+        if (!parsed.data || typeof parsed.data !== 'object') throw new Error('Invalid');
+        setImportPending(parsed.data);
+      } catch {
+        showToast(lang === 'zh' ? '无效的备份文件' : 'Invalid backup file');
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  // Export ICS (RFC 5545)
+  const handleExportICS = () => {
+    const lines = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//My Life Calendar 2027//EN',
+      'CALSCALE:GREGORIAN',
+      'X-WR-CALNAME:MY LIFE CALENDAR 2027'
+    ];
+    const fmt = (k) => k.replace(/-/g, '');
+    const addEvt = (uid, summary, dtstart, rrule = null, desc = '') => {
+      lines.push('BEGIN:VEVENT');
+      lines.push(`UID:${uid}@mylifecalendar2027`);
+      lines.push(`DTSTART;VALUE=DATE:${dtstart}`);
+      lines.push(`SUMMARY:${summary}`);
+      if (rrule) lines.push(`RRULE:${rrule}`);
+      if (desc) lines.push(`DESCRIPTION:${desc}`);
+      lines.push('END:VEVENT');
+    };
+    FEDERAL_HOLIDAYS_2027.filter((h) => h.states.includes(selectedState)).forEach((h, i) =>
+      addEvt(`fed-${i}`, h.name, fmt(h.date), null, 'Cuti Umum Persekutuan')
+    );
+    STATE_HOLIDAYS_2027.filter((h) => h.states.includes(selectedState)).forEach((h, i) =>
+      addEvt(`st-${i}`, h.name, fmt(h.date), null, `Cuti Umum Negeri (${selectedState})`)
+    );
+    birthdays.forEach((b) => addEvt(b.id, `${getPersonName(b)}'s Birthday`, `2027${b.mmdd.replace('-', '')}`, 'FREQ=YEARLY'));
+    anniversaries.forEach((a) => addEvt(a.id, a.titleEn, `2027${a.mmdd.replace('-', '')}`, 'FREQ=YEARLY'));
+    events.forEach((ev) => addEvt(ev.id, ev.title, fmt(ev.date), null, ev.description || ''));
+    lines.push('END:VCALENDAR');
+    const blob = new Blob([lines.join('\r\n')], { type: 'text/calendar;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `my-life-calendar-2027-${selectedState.toLowerCase().replace(/\s+/g, '-')}.ics`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(lang === 'zh' ? 'ICS 日历已导出' : 'ICS exported');
+  };
+
+  const requestBrowserNotifications = async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setNotifStatus('unsupported');
+      return;
+    }
+    const perm = await Notification.requestPermission();
+    setNotifStatus(perm);
+    if (perm === 'granted') {
+      showToast(lang === 'zh' ? '已开启浏览器通知！' : 'Browser notifications enabled!');
+    }
+  };
+
+  // ============================================================================
+  // 7. COMPUTED DATA: MONTH GRID, UPCOMING COUNTDOWNS, STATS, SEARCH, REMINDERS
+  // ============================================================================
+  const monthDaysCount = getDaysInMonth(2027, currentMonth);
+  const firstWeekdayMon0 = getWeekdayMon0(2027, currentMonth, 1);
+
+  const monthCells = useMemo(() => {
+    const cells = [];
+    for (let i = 0; i < firstWeekdayMon0; i++) cells.push({ empty: true, key: `empty-pre-${i}` });
+    for (let d = 1; d <= monthDaysCount; d++) {
+      cells.push({ empty: false, key: makeKey(2027, currentMonth, d), day: d });
+    }
+    while (cells.length % 7 !== 0) cells.push({ empty: true, key: `empty-post-${cells.length}` });
+    return cells;
+  }, [currentMonth, monthDaysCount, firstWeekdayMon0]);
+
+  const upcomingCountdowns = useMemo(() => {
+    const items = [];
+    // Birthdays
+    birthdays.forEach((b) => {
+      const next = getNextOccurrence(b.mmdd, realTodayKey);
+      items.push({
+        id: b.id,
+        type: 'birthday',
+        date: next,
+        days: diffDays(realTodayKey, next),
+        title: t.birthdayCountdown(getPersonName(b), diffDays(realTodayKey, next))
+      });
+    });
+    // Anniversaries
+    anniversaries.forEach((a) => {
+      const next = getNextOccurrence(a.mmdd, realTodayKey);
+      items.push({
+        id: a.id,
+        type: 'anniversary',
+        date: next,
+        days: diffDays(realTodayKey, next),
+        title: t.annivCountdown(diffDays(realTodayKey, next))
+      });
+    });
+    // Next School Holidays (2027)
+    (SCHOOL_HOLIDAYS_2027[schoolGroup] || []).forEach((s, i) => {
+      const d = diffDays(realTodayKey, s.start);
+      if (d >= 0) items.push({ id: `sch-${i}`, type: 'school', date: s.start, days: d, title: `${s.name} · ${t.schoolCountdown(d)}` });
+    });
+    // Federal/State Holidays (2027)
+    FEDERAL_HOLIDAYS_2027.filter((h) => h.states.includes(selectedState)).forEach((h, i) => {
+      const d = diffDays(realTodayKey, h.date);
+      if (d >= 0) items.push({ id: `uh-${i}`, type: 'public', date: h.date, days: d, title: `${h.name} · ${t.daysLeft(d)}` });
+    });
+    // Personal Events
+    events.forEach((ev) => {
+      const d = diffDays(realTodayKey, ev.date);
+      if (d >= 0) items.push({ id: ev.id, type: 'event', date: ev.date, days: d, title: `${ev.title} · ${t.daysLeft(d)}` });
+    });
+    return items.sort((a, b) => a.days - b.days);
+  }, [birthdays, anniversaries, schoolGroup, selectedState, events, realTodayKey, lang, t, getPersonName]);
+
+  const nextBirthday = useMemo(
+    () => upcomingCountdowns.find((i) => i.type === 'birthday'),
+    [upcomingCountdowns]
+  );
+
+  // Monthly Statistics
+  const monthlyStats = useMemo(() => {
+    let schoolDays = 0;
+    let publicHolidayCount = 0;
+    let birthdayCount = 0;
+    let eventCount = 0;
+    let pendingCount = 0;
+    let completedCount = 0;
+    const prefix = `2027-${pad2(currentMonth)}-`;
+    for (let d = 1; d <= monthDaysCount; d++) {
+      const k = makeKey(2027, currentMonth, d);
+      const info = getDateOfficialInfo(k, selectedState, schoolGroup);
+      if (info.isSchoolTerm || info.isSchoolFestive) schoolDays++;
+      if (info.federalHolidays.length > 0 || info.stateHolidays.length > 0 || info.replacementHolidays.length > 0) publicHolidayCount++;
+      birthdayCount += birthdays.filter((b) => b.mmdd === k.slice(5)).length;
+      const dayTasks = tasks[k] || [];
+      pendingCount += dayTasks.filter((tk) => !tk.completed).length;
+      completedCount += dayTasks.filter((tk) => tk.completed).length;
+    }
+    eventCount = events.filter((ev) => ev.date.startsWith(prefix)).length;
+    return { schoolDays, publicHolidayCount, birthdayCount, eventCount, pendingCount, completedCount };
+  }, [currentMonth, monthDaysCount, selectedState, schoolGroup, birthdays, tasks, events]);
+
+  // Global Search Results
+  const searchResults = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return [];
+    const res = [];
+    birthdays.forEach((b) => {
+      const nm = `${b.nameZh} ${b.nameMs} ${b.nameEn}`.toLowerCase();
+      if (nm.includes(q)) res.push({ date: `2027-${b.mmdd}`, label: `${getPersonName(b)} (Birthday)`, badge: 'Birthday' });
+    });
+    FEDERAL_HOLIDAYS_2027.forEach((h) => {
+      if (h.name.toLowerCase().includes(q)) res.push({ date: h.date, label: h.name, badge: 'Federal' });
+    });
+    STATE_HOLIDAYS_2027.forEach((h) => {
+      if (h.name.toLowerCase().includes(q)) res.push({ date: h.date, label: h.name, badge: 'State' });
+    });
+    (SCHOOL_HOLIDAYS_2027[schoolGroup] || []).forEach((s) => {
+      if (s.name.toLowerCase().includes(q)) res.push({ date: s.start, label: `${s.name} (${s.start})`, badge: 'School' });
+    });
+    events.forEach((ev) => {
+      if (ev.title.toLowerCase().includes(q) || (ev.description || '').toLowerCase().includes(q)) {
+        res.push({ date: ev.date, label: ev.title, badge: 'Event' });
+      }
+    });
+    Object.entries(notes).forEach(([d, list]) => {
+      list.forEach((n) => {
+        if (n.text.toLowerCase().includes(q)) res.push({ date: d, label: n.text, badge: 'Note' });
+      });
+    });
+    Object.entries(tasks).forEach(([d, list]) => {
+      list.forEach((tk) => {
+        if (tk.title.toLowerCase().includes(q)) res.push({ date: d, label: tk.title, badge: 'Task' });
+      });
+    });
+    return res.slice(0, 20);
+  }, [searchQuery, birthdays, schoolGroup, events, notes, tasks, getPersonName]);
+
+  // Active Reminders
+  const activeReminders = useMemo(() => {
+    const list = [];
+    events.forEach((ev) => {
+      if (ev.reminder === 'none' || ev.reminder === undefined) return;
+      const offset = Number(ev.reminder);
+      const daysUntil = diffDays(realTodayKey, ev.date);
+      if (daysUntil >= 0 && daysUntil <= offset && !dismissedReminders.includes(ev.id)) {
+        list.push({ id: ev.id, title: ev.title, date: ev.date, daysUntil, kind: 'event' });
+      }
+    });
+    return list;
+  }, [events, realTodayKey, dismissedReminders]);
+
+  // Selected Date Details
+  const selectedOfficial = useMemo(
+    () => getDateOfficialInfo(selectedDate, selectedState, schoolGroup),
+    [selectedDate, selectedState, schoolGroup]
+  );
+  const selectedBirthdays = useMemo(
+    () => birthdays.filter((b) => b.mmdd === selectedDate.slice(5)),
+    [birthdays, selectedDate]
+  );
+  const selectedAnnivs = useMemo(
+    () => anniversaries.filter((a) => a.mmdd === selectedDate.slice(5)),
+    [anniversaries, selectedDate]
+  );
+  const selectedNotes = notes[selectedDate] || [];
+  const selectedTasks = tasks[selectedDate] || [];
+  const selectedEvents = events.filter((ev) => ev.date === selectedDate);
+  const completedDayTasks = selectedTasks.filter((tk) => tk.completed).length;
+
+  // Week View Dates
+  const weekDates = useMemo(() => {
+    const { y, m, d } = parseKey(selectedDate);
+    const wd = getWeekdayMon0(y, m, d);
+    const mondayKey = addDays(selectedDate, -wd);
+    return Array.from({ length: 7 }, (_, i) => addDays(mondayKey, i));
+  }, [selectedDate]);
+
+  // Reusable Date Details Content (for Desktop Right Sidebar & Mobile Bottom Sheet)
+  const renderDateDetails = () => (
+    <div className="flex flex-col gap-5">
+      {/* Header */}
+      <div className="flex items-start justify-between gap-2 border-b-2 pb-3" style={{ borderColor: theme.borderAlt }}>
+        <div>
+          <div className="text-xs font-bold uppercase tracking-wider" style={{ color: theme.accentDeep }}>
+            {selectedDate}
+          </div>
+          <h3 className="text-xl font-bold" style={{ fontFamily: "'Fredoka', 'Noto Sans SC', sans-serif", color: theme.ink }}>
+            {formatReadableDate(selectedDate)}
+          </h3>
+        </div>
+        <div className="flex items-center gap-1.5">
+          {(selectedBirthdays.length > 0 || selectedAnnivs.length > 0) && (
+            <button
+              onClick={() => handleDateClick(selectedDate, true)}
+              className="rounded-full border-2 p-2 transition hover:scale-105"
+              title={t.celebrate}
+              style={{ backgroundColor: '#F9CBE7', borderColor: '#F575A6', color: '#B62D68' }}
+            >
+              <PartyPopper size={18} />
+            </button>
+          )}
+          <button
+            onClick={() => toggleFavourite(selectedDate)}
+            className="rounded-full border-2 p-2 transition hover:scale-105"
+            title={t.favourite}
+            style={{ backgroundColor: theme.surface, borderColor: theme.borderAlt }}
+          >
+            <Star size={18} fill={favourites.includes(selectedDate) ? '#F5B82E' : 'none'} color={favourites.includes(selectedDate) ? '#C98A09' : theme.muted} />
+          </button>
+        </div>
+      </div>
+
+      {/* Holidays & Special Badges */}
+      <div className="flex flex-col gap-2">
+        {selectedAnnivs.map((a) => (
+          <div key={a.id} className="flex items-center gap-2 rounded-xl border-2 px-3 py-2 text-sm font-bold" style={{ background: 'linear-gradient(90deg, #F9CBE7 0%, #F795C7 100%)', borderColor: '#F575A6', color: '#5A1233' }}>
+            <Heart size={16} fill="#F575A6" color="#9D174D" />
+            <span>{lang === 'zh' ? a.titleZh : lang === 'ms' ? a.titleMs : a.titleEn}</span>
+          </div>
+        ))}
+        {selectedBirthdays.map((b) => (
+          <div key={b.id} className="flex items-center justify-between gap-2 rounded-xl border-2 px-3 py-2 text-sm font-bold" style={{ backgroundColor: '#F9CBE7', borderColor: '#F795C7', color: '#6E1843' }}>
+            <div className="flex items-center gap-2">
+              <Cake size={16} color="#F575A6" />
+              <span>{getPersonName(b)}</span>
+            </div>
+            {!b.builtIn && (
+              <button
+                onClick={() => handleDeleteBirthday(b.id)}
+                className="opacity-70 hover:opacity-100"
+              >
+                <Trash2 size={14} />
+              </button>
+            )}
+          </div>
+        ))}
+        {selectedOfficial.federalHolidays.map((h, i) => (
+          <div key={`fed-${i}`} className="rounded-xl border-2 px-3 py-2 text-sm" style={{ backgroundColor: '#FEF0B3', borderColor: '#E5B83B', color: '#3B2B08' }}>
+            <div className="font-bold">
+              {h.name} {h.tentative ? '*' : ''}
+            </div>
+            <div className="text-xs opacity-80">
+              Cuti Umum Persekutuan{lang === 'zh' && HOLIDAY_EXPLANATIONS_ZH[h.name] ? ` · ${HOLIDAY_EXPLANATIONS_ZH[h.name]}` : ''}
+            </div>
+          </div>
+        ))}
+        {selectedOfficial.stateHolidays.map((h, i) => (
+          <div key={`st-${i}`} className="rounded-xl border-2 px-3 py-2 text-sm" style={{ backgroundColor: '#FEF0B3', borderColor: '#E5B83B', color: '#3B2B08' }}>
+            <div className="font-bold">
+              {h.name} {h.tentative ? '*' : ''}
+            </div>
+            <div className="text-xs opacity-80">
+              Cuti Umum Negeri ({selectedState}){lang === 'zh' && HOLIDAY_EXPLANATIONS_ZH[h.name] ? ` · ${HOLIDAY_EXPLANATIONS_ZH[h.name]}` : ''}
+            </div>
+          </div>
+        ))}
+        {selectedOfficial.replacementHolidays.map((h, i) => (
+          <div key={`rep-${i}`} className="rounded-xl border-2 px-3 py-2 text-sm" style={{ backgroundColor: '#FEF0B3', borderColor: '#E5B83B', color: '#3B2B08' }}>
+            <div className="font-bold">{h.name}</div>
+            <div className="text-xs opacity-80">Cuti Ganti ({selectedState})</div>
+          </div>
+        ))}
+        {selectedOfficial.isSchoolTerm && (
+          <div className="rounded-xl border-2 px-3 py-2 text-sm" style={{ backgroundColor: '#FEF4C7', borderColor: '#E5B83B', color: '#3B2B08' }}>
+            <div className="font-bold">{selectedOfficial.schoolTermLabel}</div>
+            <div className="text-xs opacity-80">
+              Cuti Sekolah KPM · Kumpulan {schoolGroup}
+              {lang === 'zh' && HOLIDAY_EXPLANATIONS_ZH[selectedOfficial.schoolTermLabel] ? ` · ${HOLIDAY_EXPLANATIONS_ZH[selectedOfficial.schoolTermLabel]}` : ''}
+            </div>
+          </div>
+        )}
+        {selectedOfficial.schoolFestiveLabels.map((lbl, i) => (
+          <div key={`sf-${i}`} className="rounded-xl border-2 px-3 py-2 text-sm" style={{ backgroundColor: '#FEF4C7', borderColor: '#E5B83B', color: '#3B2B08' }}>
+            <div className="font-bold">{lbl}</div>
+            <div className="text-xs opacity-80">Kumpulan {schoolGroup}</div>
+          </div>
+        ))}
+        {selectedOfficial.otherStateHolidays.map((h, i) => (
+          <div key={`oth-${i}`} className="rounded-xl border-2 px-3 py-1.5 text-xs" style={{ backgroundColor: theme.surface, borderColor: theme.border, color: theme.muted }}>
+            <span className="font-semibold">{h.name}</span> — <span>{h.states.join(', ')}</span>
+          </div>
+        ))}
+      </div>
+
+      {/* Scheduled Personal Events */}
+      <div>
+        <div className="mb-2 flex items-center justify-between">
+          <h4 className="flex items-center gap-1.5 text-sm font-bold" style={{ color: theme.ink }}>
+            <CalendarIcon size={15} color={theme.accentDeep} /> {t.events} ({selectedEvents.length})
+          </h4>
+          <button
+            onClick={() => {
+              setEvForm({ id: null, title: '', date: selectedDate, allDay: false, startTime: '09:00', endTime: '10:00', location: '', description: '', category: 'personal', reminder: '1' });
+              setQuickAddTab('event');
+            }}
+            className="rounded-full px-2.5 py-0.5 text-xs font-bold text-white transition hover:opacity-90"
+            style={{ backgroundColor: theme.accentDeep }}
+          >
+            + {t.addEvent}
+          </button>
+        </div>
+        {selectedEvents.length === 0 ? (
+          <p className="rounded-xl border px-3 py-2 text-xs italic" style={{ backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.muted }}>{t.noEvents}</p>
+        ) : (
+          <div className="space-y-2">
+            {selectedEvents.map((ev) => (
+              <div key={ev.id} className="rounded-xl border-2 p-2.5 text-xs" style={{ backgroundColor: '#D6E4FA', borderColor: '#447AC4', color: '#1B3664' }}>
+                <div className="flex items-start justify-between gap-2">
+                  <div className="font-bold">{ev.title}</div>
+                  <div className="flex items-center gap-1">
+                    <button onClick={() => { setEvForm(ev); setQuickAddTab('event'); }} className="opacity-75 hover:opacity-100"><Edit3 size={13} /></button>
+                    <button onClick={() => handleDeleteEvent(ev.id)} className="opacity-75 hover:opacity-100"><Trash2 size={13} /></button>
+                  </div>
+                </div>
+                <div className="mt-1 flex flex-wrap gap-2 opacity-85">
+                  <span>{ev.allDay ? t.allDay : `${ev.startTime} – ${ev.endTime}`}</span>
+                  {ev.location && <span>· {ev.location}</span>}
+                </div>
+                {ev.description && <p className="mt-1 opacity-80">{ev.description}</p>}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Daily To-Do List */}
+      <div>
+        <div className="mb-2 flex items-center justify-between">
+          <h4 className="flex items-center gap-1.5 text-sm font-bold" style={{ color: theme.ink }}>
+            <CheckSquare size={15} color="#447AC4" /> {t.todoList}
+          </h4>
+          <span className="rounded-full px-2 py-0.5 text-xs font-bold" style={{ backgroundColor: '#C4B5E0', color: theme.ink }}>
+            {completedDayTasks}/{selectedTasks.length}
+          </span>
+        </div>
+        {selectedTasks.length > 0 && (
+          <div className="mb-2.5 h-2.5 w-full overflow-hidden rounded-full border" style={{ backgroundColor: theme.inputBg, borderColor: theme.border }}>
+            <div
+              className="h-full rounded-full transition-all duration-300"
+              style={{ width: `${Math.round((completedDayTasks / selectedTasks.length) * 100)}%`, background: 'linear-gradient(90deg, #F575A6 0%, #447AC4 100%)' }}
+            />
+          </div>
+        )}
+        <div className="mb-2 flex gap-1.5">
+          <input
+            value={taskInput}
+            onChange={(e) => setTaskInput(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && handleAddTask()}
+            placeholder={t.taskPlaceholder}
+            className="min-w-0 flex-1 rounded-xl border-2 px-3 py-1.5 text-xs outline-none"
+            style={{ backgroundColor: theme.inputBg, borderColor: theme.borderAlt, color: theme.ink }}
+          />
+          <select
+            value={taskPriority}
+            onChange={(e) => setTaskPriority(e.target.value)}
+            className="rounded-xl border-2 px-2 py-1.5 text-xs font-semibold outline-none"
+            style={{ backgroundColor: theme.inputBg, borderColor: theme.borderAlt, color: theme.ink }}
+          >
+            <option value="high">{t.priorityHigh}</option>
+            <option value="medium">{t.priorityMedium}</option>
+            <option value="low">{t.priorityLow}</option>
+          </select>
+          <button
+            onClick={handleAddTask}
+            className="rounded-xl px-3 py-1.5 text-xs font-bold text-white shadow-sm transition hover:opacity-90"
+            style={{ backgroundColor: '#447AC4' }}
+          >
+            +
+          </button>
+        </div>
+        <div className="mb-2 flex gap-1">
+          {['all', 'pending', 'completed'].map((f) => (
+            <button
+              key={f}
+              onClick={() => setTaskFilter(f)}
+              className="rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition"
+              style={{
+                backgroundColor: taskFilter === f ? '#447AC4' : theme.inputBg,
+                borderColor: taskFilter === f ? '#447AC4' : theme.border,
+                color: taskFilter === f ? '#FFFFFF' : theme.muted
+              }}
+            >
+              {f === 'all' ? t.filters.all : f === 'pending' ? t.pending : t.completed}
+            </button>
+          ))}
+        </div>
+        <div className="space-y-1.5">
+          {selectedTasks
+            .filter((tk) => (taskFilter === 'all' ? true : taskFilter === 'pending' ? !tk.completed : tk.completed))
+            .map((tk) => (
+              <div
+                key={tk.id}
+                className="flex items-center justify-between gap-2 rounded-xl border-2 px-2.5 py-1.5 text-xs"
+                style={{ backgroundColor: theme.inputBg, borderColor: theme.border }}
+              >
+                <button onClick={() => toggleTask(selectedDate, tk.id)} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+                  {tk.completed ? <CheckSquare size={15} color="#447AC4" /> : <Square size={15} color={theme.accent} />}
+                  <span className={tk.completed ? 'line-through opacity-55' : 'font-semibold'}>{tk.title}</span>
+                </button>
+                <span
+                  className="rounded-full px-2 py-0.5 text-[10px] font-bold"
+                  style={{
+                    backgroundColor: tk.priority === 'high' ? '#F575A6' : tk.priority === 'medium' ? '#C4B5E0' : '#85AADF',
+                    color: tk.priority === 'medium' ? '#2A1D3D' : '#FFFFFF'
+                  }}
+                >
+                  {tk.priority === 'high' ? t.priorityHigh : tk.priority === 'medium' ? t.priorityMedium : t.priorityLow}
+                </span>
+                <button onClick={() => deleteTask(selectedDate, tk.id)} className="opacity-60 hover:opacity-100">
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            ))}
+        </div>
+      </div>
+
+      {/* Daily Notes */}
+      <div>
+        <div className="mb-2 flex items-center justify-between">
+          <h4 className="flex items-center gap-1.5 text-sm font-bold" style={{ color: theme.ink }}>
+            <FileText size={15} color="#F575A6" /> {t.dailyNotes}
+          </h4>
+          {autoSaveStamp && (
+            <span className="text-[11px] font-medium" style={{ color: theme.muted }}>
+              {t.autoSaved} {autoSaveStamp}
+            </span>
+          )}
+        </div>
+        <textarea
+          value={noteInput}
+          onChange={(e) => setNoteInput(e.target.value)}
+          rows={2}
+          placeholder={t.addNotePlaceholder}
+          className="mb-2 w-full rounded-xl border-2 px-3 py-2 text-xs outline-none"
+          style={{ backgroundColor: theme.inputBg, borderColor: '#F795C7', color: theme.ink }}
+        />
+        <button
+          onClick={handleSaveNote}
+          className="mb-3 rounded-xl px-4 py-1.5 text-xs font-bold text-white shadow-sm transition hover:opacity-90"
+          style={{ background: 'linear-gradient(90deg, #F575A6 0%, #F795C7 100%)' }}
+        >
+          {t.saveNote}
+        </button>
+        <div className="space-y-2">
+          {selectedNotes.map((n) => (
+            <div key={n.id} className="rounded-xl border-2 p-2.5 text-xs" style={{ backgroundColor: '#F9CBE7', borderColor: '#F795C7' }}>
+              <p className="whitespace-pre-wrap font-medium leading-relaxed" style={{ color: theme.ink }}>{n.text}</p>
+              <div className="mt-1.5 flex justify-end gap-2 opacity-75">
+                <button onClick={() => { setNoteInput(n.text); setEditingNoteId(n.id); }}><Edit3 size={13} /></button>
+                <button onClick={() => handleDeleteNote(selectedDate, n.id)}><Trash2 size={13} /></button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+
+  // ============================================================================
+  // 8. RENDER
+  // ============================================================================
+  return (
+    <div
+      className="cal-app-bg min-h-screen transition-all duration-300"
+      style={{
+        background: theme.canvas,
+        color: theme.ink,
+        fontFamily: "'Nunito', 'Noto Sans SC', sans-serif"
+      }}
+    >
+      {/* Dynamic Google Fonts + Custom Keyframe Animations + Print Styles */}
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Fredoka:wght@400;500;600;700&family=Nunito:wght@400;600;700;800&family=Noto+Sans+SC:wght@400;500;600;700&display=swap');
+        @keyframes kawaiiFloat {
+          0%, 100% { transform: translateY(0px); }
+          50% { transform: translateY(-4px); }
+        }
+        .kawaii-float { animation: kawaiiFloat 3.6s ease-in-out infinite; }
+        @keyframes calFall {
+          0% { transform: translateY(-20px) rotate(0deg); opacity: 1; }
+          100% { transform: translateY(105vh) rotate(540deg); opacity: 0; }
+        }
+        @keyframes calRise {
+          0% { transform: translateY(110vh) translateX(0); opacity: 0.9; }
+          100% { transform: translateY(-120px) translateX(24px); opacity: 0; }
+        }
+        @keyframes calPopIn {
+          0% { transform: scale(0.82); opacity: 0; }
+          100% { transform: scale(1); opacity: 1; }
+        }
+        @keyframes headerSlideDown {
+          0% { opacity: 0; transform: translateY(-8px); }
+          100% { opacity: 1; transform: translateY(0); }
+        }
+        .header-slide-down { animation: headerSlideDown 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+        @media (prefers-reduced-motion: reduce) {
+          .header-slide-down { animation: none; }
+        }
+        @keyframes calFlame {
+          0%, 100% { transform: scaleY(1); }
+          50% { transform: scaleY(1.25); }
+        }
+        .cal-confetti { position: absolute; top: -10px; border-radius: 2px; animation: calFall 3s linear forwards; }
+        .cal-balloon { position: absolute; bottom: -60px; animation: calRise 4.2s ease-out forwards; }
+        .cal-heart-float { position: absolute; bottom: -30px; animation: calRise 3.8s ease-out forwards; }
+        .cal-pop-in { animation: calPopIn 0.35s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+        .cal-flame { transform-origin: center bottom; animation: calFlame 0.6s infinite ease-in-out; }
+        @media print {
+          .no-print { display: none !important; }
+          body, .cal-app-bg { background: #fff !important; }
+        }
+      `}</style>
+
+      {/* HEADER */}
+      <header
+        className="no-print sticky top-0 z-30 border-b-2 backdrop-blur-md"
+        style={{
+          background: theme.headerBg,
+          borderColor: '#F575A6',
+          boxShadow: '0 6px 20px rgba(68, 122, 196, 0.22)'
+        }}
+      >
+        <div className="mx-auto max-w-[1440px] px-3 py-2 sm:px-6 lg:py-3">
+          {/* 手机端紧凑单行栏（默认收起顶部标题详情与设置） */}
+          <div className="flex items-center justify-between gap-2 lg:hidden">
+            <button
+              type="button"
+              onClick={() => setMobileHeaderOpen((prev) => !prev)}
+              aria-expanded={mobileHeaderOpen}
+              aria-controls="collapsible-header-body"
+              className="flex min-w-0 flex-1 items-center gap-2 rounded-xl py-0.5 text-left transition active:scale-[0.98]"
+            >
+              <div
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border-2 shadow-sm"
+                style={{
+                  background: 'linear-gradient(135deg, #F575A6 0%, #447AC4 100%)',
+                  borderColor: '#F9CBE7',
+                  color: '#FFFFFF'
+                }}
+              >
+                <CalendarIcon size={16} />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div
+                  className="truncate text-sm font-bold leading-tight tracking-wide"
+                  style={{ fontFamily: "'Fredoka', 'Noto Sans SC', sans-serif", color: theme.ink }}
+                >
+                  {t.appTitle}
+                </div>
+                <div className="truncate text-[10px] font-bold" style={{ color: theme.muted }}>
+                  {selectedState} · Kumpulan {schoolGroup}
+                </div>
+              </div>
+            </button>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setShowSyncModal(true)}
+                aria-label={t.syncTitle}
+                className="inline-flex items-center gap-1 rounded-full border-2 px-2.5 py-1.5 text-[11px] font-bold shadow-sm transition active:scale-95"
+                style={{
+                  backgroundColor: syncStatus === 'error' ? '#FFE1EC' : theme.inputBg,
+                  borderColor: syncStatus === 'synced' ? '#447AC4' : syncStatus === 'error' ? '#F575A6' : '#85AADF',
+                  color: syncStatus === 'error' ? '#B62D68' : theme.ink
+                }}
+              >
+                {syncStatus === 'syncing' || syncStatus === 'connecting' ? (
+                  <RefreshCw size={12} className="animate-spin" style={{ color: '#447AC4' }} />
+                ) : syncStatus === 'offline' || syncStatus === 'error' ? (
+                  <CloudOff size={12} style={{ color: '#F575A6' }} />
+                ) : (
+                  <Cloud size={12} style={{ color: '#447AC4' }} />
+                )}
+                <span>
+                  {syncStatus === 'synced'
+                    ? t.syncStatusSynced
+                    : syncStatus === 'syncing'
+                    ? t.syncStatusSyncing
+                    : syncStatus === 'connecting'
+                    ? t.syncStatusConnecting
+                    : syncStatus === 'error'
+                    ? t.syncStatusError
+                    : t.syncStatusOffline}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setMobileHeaderOpen((prev) => !prev)}
+                aria-expanded={mobileHeaderOpen}
+                aria-controls="collapsible-header-body"
+                aria-label={t.titleAndSettings}
+                className="relative inline-flex shrink-0 items-center gap-1 rounded-full border-2 px-3 py-1.5 text-xs font-bold shadow-sm transition active:scale-95"
+                style={{
+                  background: mobileHeaderOpen
+                    ? 'linear-gradient(90deg, #F575A6 0%, #F795C7 100%)'
+                    : theme.inputBg,
+                  borderColor: mobileHeaderOpen ? '#F9CBE7' : '#447AC4',
+                  color: mobileHeaderOpen ? '#FFFFFF' : theme.ink
+                }}
+              >
+                {!mobileHeaderOpen && activeReminders.length > 0 && (
+                  <span
+                    className="h-2 w-2 rounded-full"
+                    style={{ backgroundColor: '#F575A6' }}
+                    aria-hidden="true"
+                  />
+                )}
+                <span>{mobileHeaderOpen ? t.collapseHeader : t.expandHeader}</span>
+                {mobileHeaderOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+              </button>
+            </div>
+          </div>
+
+          {/* 可收缩标题与设置内容区（手机端默认收起，桌面端始终展开） */}
+          <div
+            id="collapsible-header-body"
+            className={`${
+              mobileHeaderOpen
+                ? 'mt-2.5 flex header-slide-down border-t-2 pt-2.5'
+                : 'hidden'
+            } flex-col gap-3 lg:mt-0 lg:flex lg:flex-row lg:items-center lg:justify-between lg:border-t-0 lg:pt-0`}
+            style={{ borderColor: 'rgba(245, 117, 166, 0.45)' }}
+          >
+            {/* Brand Title & Kawaii Mascots */}
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div
+                  className="hidden h-11 w-11 shrink-0 items-center justify-center rounded-2xl border-2 shadow-sm lg:flex"
+                  style={{
+                    background: 'linear-gradient(135deg, #F575A6 0%, #447AC4 100%)',
+                    borderColor: '#F9CBE7',
+                    color: '#FFFFFF'
+                  }}
+                >
+                  <CalendarIcon size={22} />
+                </div>
+                <div>
+                  <h1
+                    className="text-base font-bold leading-tight tracking-wide sm:text-xl"
+                    style={{ fontFamily: "'Fredoka', 'Noto Sans SC', sans-serif", color: theme.ink }}
+                  >
+                    {t.appTitle}
+                  </h1>
+                  <p className="text-[11px] font-semibold italic sm:text-xs" style={{ color: theme.muted }}>
+                    {t.appSubtitle}
+                  </p>
+                </div>
+              </div>
+              <KawaiiMascotBanner animate={animationsEnabled} alwaysVisible={true} />
+            </div>
+
+            {/* Controls: Search, State, Language, Sync, Reminders, Settings */}
+            <div className="flex flex-wrap items-center gap-2 lg:flex-nowrap">
+              {/* Search Bar */}
+              <div className="relative w-full sm:w-56 lg:w-64">
+                <div
+                  className="flex items-center gap-2 rounded-full border-2 px-3 py-1.5 shadow-sm"
+                  style={{ backgroundColor: theme.inputBg, borderColor: '#447AC4' }}
+                >
+                  <Search size={14} style={{ color: '#447AC4' }} className="shrink-0" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => {
+                      setSearchQuery(e.target.value);
+                      setSearchOpen(true);
+                    }}
+                    onFocus={() => setSearchOpen(true)}
+                    onBlur={() => setTimeout(() => setSearchOpen(false), 200)}
+                    placeholder={t.searchPlaceholder}
+                    className="min-w-0 flex-1 bg-transparent text-xs font-semibold outline-none"
+                    style={{ color: theme.ink }}
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery('');
+                        setSearchOpen(false);
+                      }}
+                      className="opacity-70 hover:opacity-100"
+                      aria-label="Clear search"
+                    >
+                      <X size={13} />
+                    </button>
+                  )}
+                </div>
+
+                {searchOpen && searchQuery.trim() && (
+                  <div
+                    className="absolute left-0 right-0 top-full z-40 mt-1.5 max-h-64 overflow-y-auto rounded-2xl border-2 p-2 shadow-xl sm:w-72"
+                    style={{ background: theme.cardSolid, borderColor: '#F575A6' }}
+                  >
+                    {searchResults.length === 0 ? (
+                      <div className="px-3 py-2 text-xs font-medium" style={{ color: theme.muted }}>
+                        —
+                      </div>
+                    ) : (
+                      searchResults.map((res, idx) => (
+                        <button
+                          key={`${res.date}-${idx}`}
+                          type="button"
+                          onClick={() => {
+                            handleDateClick(res.date, true);
+                            setSearchOpen(false);
+                            setMobileHeaderOpen(false);
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition hover:bg-white/60"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate font-bold" style={{ color: theme.ink }}>
+                              {res.label}
+                            </div>
+                            <div className="text-[10px] font-semibold" style={{ color: theme.muted }}>
+                              {res.date}
+                            </div>
+                          </div>
+                          <span
+                            className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold text-white"
+                            style={{ backgroundColor: '#447AC4' }}
+                          >
+                            {res.badge}
+                          </span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:flex-nowrap">
+                {/* State Selector */}
+                <div
+                  className="flex items-center gap-1 rounded-full border-2 px-2.5 py-1.5 text-xs font-bold shadow-sm"
+                  style={{ backgroundColor: theme.inputBg, borderColor: '#85AADF', color: theme.ink }}
+                >
+                  <MapPin size={13} style={{ color: '#447AC4' }} className="shrink-0" />
+                  <select
+                    value={selectedState}
+                    onChange={(e) => handleStateChange(e.target.value)}
+                    aria-label={t.state}
+                    className="bg-transparent text-xs font-bold outline-none"
+                    style={{ color: theme.ink }}
+                  >
+                    {ALL_STATES.map((st) => (
+                      <option key={st.name} value={st.name}>
+                        {st.name} ({st.group})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Language Toggle */}
+                <div className="flex items-center overflow-hidden rounded-full border-2 text-xs font-bold shadow-sm" style={{ borderColor: '#F575A6', backgroundColor: theme.inputBg }}>
+                  {['zh', 'ms', 'en'].map((code) => (
+                    <button
+                      key={code}
+                      type="button"
+                      onClick={() => handleLangChange(code)}
+                      className="px-2.5 py-1.5 transition"
+                      style={{
+                        backgroundColor: lang === code ? '#F575A6' : 'transparent',
+                        color: lang === code ? '#FFFFFF' : theme.ink
+                      }}
+                    >
+                      {code === 'zh' ? '中文' : code === 'ms' ? 'BM' : 'EN'}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {/* Cloud Sync Badge */}
+                  <button
+                    type="button"
+                    onClick={() => setShowSyncModal(true)}
+                    className="inline-flex items-center gap-1.5 rounded-full border-2 px-3 py-1.5 text-xs font-bold shadow-sm transition hover:scale-105"
+                    style={{
+                      borderColor: syncStatus === 'error' ? '#F575A6' : '#447AC4',
+                      backgroundColor: syncStatus === 'synced' ? '#DCE7FA' : syncStatus === 'error' ? '#FFE1EC' : theme.inputBg,
+                      color: syncStatus === 'error' ? '#9D174D' : '#1E325C'
+                    }}
+                    title={t.syncTitle}
+                  >
+                    {syncStatus === 'syncing' || syncStatus === 'connecting' ? (
+                      <RefreshCw size={14} className="animate-spin" color="#447AC4" />
+                    ) : syncStatus === 'offline' || syncStatus === 'error' ? (
+                      <CloudOff size={14} color="#F575A6" />
+                    ) : (
+                      <Cloud size={14} color="#447AC4" />
+                    )}
+                    <span>
+                      {syncMode === 'room' && syncRoomCode
+                        ? `#${syncRoomCode.slice(0, 8)}`
+                        : syncStatus === 'synced'
+                        ? t.syncStatusSynced
+                        : syncStatus === 'syncing'
+                        ? t.syncStatusSyncing
+                        : syncStatus === 'connecting'
+                        ? t.syncStatusConnecting
+                        : syncStatus === 'error'
+                        ? t.syncStatusError
+                        : t.syncStatusOffline}
+                    </span>
+                  </button>
+
+                  {/* Reminder Bell */}
+                  <button
+                    type="button"
+                    onClick={() => setShowReminders(true)}
+                    className="relative rounded-full border-2 p-2 shadow-sm transition hover:scale-105"
+                    style={{ backgroundColor: theme.inputBg, borderColor: '#85AADF', color: '#447AC4' }}
+                    title={t.reminders}
+                    aria-label={t.reminders}
+                  >
+                    <Bell size={15} />
+                    {activeReminders.length > 0 && (
+                      <span
+                        className="absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[9px] font-extrabold text-white"
+                        style={{ backgroundColor: '#F575A6' }}
+                      >
+                        {activeReminders.length}
+                      </span>
+                    )}
+                  </button>
+
+                  {/* Settings & Backup */}
+                  <button
+                    type="button"
+                    onClick={() => setShowSettings(true)}
+                    className="rounded-full border-2 p-2 shadow-sm transition hover:scale-105"
+                    style={{ backgroundColor: theme.inputBg, borderColor: '#F575A6', color: '#B62D68' }}
+                    title={t.settings}
+                    aria-label={t.settings}
+                  >
+                    <Settings size={15} />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      {/* MAIN CONTENT */}
+      <main className="mx-auto max-w-[1440px] px-3 py-5 sm:px-6">
+        {/* TOP NAVIGATION BAR: MONTH CONTROLS + VIEW SWITCHER */}
+        <div
+          className="no-print mb-4 flex flex-wrap items-center justify-between gap-3 rounded-3xl border-2 px-4 py-3 shadow-sm"
+          style={{ background: theme.card, borderColor: theme.borderAlt }}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setCurrentMonth((m) => (m === 1 ? 12 : m - 1))}
+              className="rounded-full border-2 p-1.5 transition hover:scale-105"
+              style={{ backgroundColor: theme.inputBg, borderColor: '#85AADF', color: theme.ink }}
+              aria-label="Previous Month"
+            >
+              <ChevronLeft size={18} />
+            </button>
+            <h2
+              className="min-w-[128px] text-center text-lg font-bold sm:text-xl"
+              style={{ fontFamily: "'Fredoka', 'Noto Sans SC', sans-serif", color: theme.ink }}
+            >
+              2027 · {t.months[currentMonth - 1]}
+            </h2>
+            <button
+              type="button"
+              onClick={() => setCurrentMonth((m) => (m === 12 ? 1 : m + 1))}
+              className="rounded-full border-2 p-1.5 transition hover:scale-105"
+              style={{ backgroundColor: theme.inputBg, borderColor: '#85AADF', color: theme.ink }}
+              aria-label="Next Month"
+            >
+              <ChevronRight size={18} />
+            </button>
+            <button
+              type="button"
+              onClick={handleTodayClick}
+              className="ml-1 rounded-full border-2 px-3.5 py-1 text-xs font-bold shadow-sm transition hover:scale-105"
+              style={{ backgroundColor: '#F575A6', borderColor: '#F9CBE7', color: '#FFFFFF' }}
+            >
+              {t.today}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              className="inline-flex overflow-hidden rounded-full border-2 text-xs font-bold shadow-sm"
+              style={{ borderColor: '#447AC4', backgroundColor: theme.inputBg }}
+            >
+              {[
+                { id: 'month', label: t.monthView, icon: Grid },
+                { id: 'week', label: t.weekView, icon: Columns },
+                { id: 'agenda', label: t.agendaView, icon: List },
+                { id: 'year', label: t.yearView, icon: Layers }
+              ].map((v) => {
+                const Icon = v.icon;
+                const active = viewMode === v.id;
+                return (
+                  <button
+                    key={v.id}
+                    type="button"
+                    onClick={() => setViewMode(v.id)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 transition"
+                    style={{
+                      backgroundColor: active ? '#447AC4' : 'transparent',
+                      color: active ? '#FFFFFF' : theme.ink
+                    }}
+                  >
+                    <Icon size={13} />
+                    <span>{v.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* CATEGORY FILTER PILLS */}
+        <div className="no-print mb-4 flex flex-wrap items-center gap-2">
+          {Object.entries(categoryFilters).map(([key, enabled]) => {
+            const pillColors = {
+              birthday: { bg: '#F795C7', border: '#F575A6', text: '#3B0F26' },
+              anniversary: { bg: '#F575A6', border: '#D44880', text: '#FFFFFF' },
+              school: { bg: '#FEF0B3', border: '#E5B83B', text: '#3B2B08' },
+              public: { bg: '#FEF0B3', border: '#E5B83B', text: '#3B2B08' },
+              event: { bg: '#85AADF', border: '#447AC4', text: '#162C52' },
+              task: { bg: '#C4B5E0', border: '#7B66B0', text: '#2A1D3D' }
+            };
+            const pc = pillColors[key] || { bg: theme.surface, border: theme.borderAlt, text: theme.ink };
+            return (
+              <button
+                key={key}
+                onClick={() => handleToggleCategoryFilter(key)}
+                className="rounded-full border-2 px-3 py-1 text-xs font-bold shadow-sm transition hover:scale-105"
+                style={{
+                  borderColor: pc.border,
+                  backgroundColor: enabled ? pc.bg : theme.inputBg,
+                  color: enabled ? pc.text : theme.muted,
+                  opacity: enabled ? 1 : 0.5
+                }}
+              >
+                {t.filters[key]}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* DESKTOP SPLIT: CALENDAR + DATE DETAILS */}
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+          {/* LEFT: CALENDAR VIEWS */}
+          <div className="lg:col-span-8">
+            <div
+              className="rounded-3xl border-2 p-3 sm:p-5"
+              style={{
+                background: theme.card,
+                borderColor: theme.borderAlt,
+                boxShadow: theme.shadow
+              }}
+            >
+              {/* MONTH VIEW */}
+              {viewMode === 'month' && (
+                <>
+                  <div className="mb-2.5 grid grid-cols-7 gap-1.5 text-center text-xs font-bold sm:gap-2">
+                    {t.weekdaysShort.map((wd, i) => (
+                      <div
+                        key={wd}
+                        className="rounded-xl border-2 py-1.5 shadow-sm"
+                        style={{
+                          backgroundColor: i >= 5 ? theme.weekendHeaderBg : theme.weekdayHeaderBg,
+                          borderColor: i >= 5 ? '#F575A6' : '#447AC4',
+                          color: i >= 5 ? '#4F102F' : '#1E2A4D'
+                        }}
+                      >
+                        {wd}
+                      </div>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-7 gap-1.5 sm:gap-2">
+                    {monthCells.map((cell) => {
+                      if (cell.empty) {
+                        return (
+                          <div
+                            key={cell.key}
+                            className="min-h-[68px] rounded-2xl border border-dashed sm:min-h-[96px]"
+                            style={{ borderColor: 'rgba(133, 170, 223, 0.35)', backgroundColor: 'rgba(196, 181, 224, 0.16)' }}
+                          />
+                        );
+                      }
+                      const info = getDateOfficialInfo(cell.key, selectedState, schoolGroup);
+                      const mmdd = cell.key.slice(5);
+                      const dayBdays = categoryFilters.birthday ? birthdays.filter((b) => b.mmdd === mmdd) : [];
+                      const dayAnnivs = categoryFilters.anniversary ? anniversaries.filter((a) => a.mmdd === mmdd) : [];
+                      const dayEvents = categoryFilters.event ? events.filter((ev) => ev.date === cell.key) : [];
+                      const dayTasks = categoryFilters.task ? tasks[cell.key] || [] : [];
+                      const dayNotes = notes[cell.key] || [];
+                      const { y, m, d } = parseKey(cell.key);
+                      const isWeekend = getWeekdayMon0(y, m, d) >= 5;
+                      const isSelected = cell.key === selectedDate;
+                      const isToday = cell.key === realTodayKey;
+                      const showYellow = info.hasYellowHighlight && (categoryFilters.school || categoryFilters.public);
+                      const isFav = favourites.includes(cell.key);
+
+                      // Every day box has a distinct tinted fill and visible colored border (NO plain white!)
+                      const cellBg = showYellow
+                        ? 'linear-gradient(145deg, #FEF0B3 0%, #FDE68A 100%)'
+                        : isWeekend
+                        ? theme.weekendBg
+                        : theme.dayBg;
+                      const cellBorder = isSelected
+                        ? theme.selectedBorder
+                        : showYellow
+                        ? '#E5B83B'
+                        : isWeekend
+                        ? theme.weekendBorder
+                        : theme.dayBorder;
+
+                      return (
+                        <button
+                          key={cell.key}
+                          onClick={() => handleDateClick(cell.key, true)}
+                          className="group relative flex min-h-[70px] flex-col rounded-2xl p-1.5 text-left transition duration-150 hover:scale-[1.03] hover:shadow-md sm:min-h-[98px] sm:p-2"
+                          style={{
+                            background: cellBg,
+                            borderStyle: 'solid',
+                            borderColor: cellBorder,
+                            borderWidth: isSelected ? '2.5px' : '2px',
+                            boxShadow: isSelected ? '0 0 0 3px rgba(245, 117, 166, 0.45)' : '0 2px 6px rgba(68, 122, 196, 0.12)'
+                          }}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span
+                              className="flex h-6 w-6 items-center justify-center rounded-full text-xs font-extrabold sm:text-sm"
+                              style={{
+                                backgroundColor: isToday ? theme.todayBg : 'transparent',
+                                color: isToday ? '#FFFFFF' : isWeekend ? '#9D1D58' : '#1E325C'
+                              }}
+                            >
+                              {cell.day}
+                            </span>
+                            {isFav && <Star size={12} fill="#F5B82E" color="#B57B00" />}
+                          </div>
+
+                          <div className="mt-1 flex flex-col gap-0.5 overflow-hidden">
+                            {dayAnnivs.length > 0 && (
+                              <div className="flex items-center gap-0.5 truncate rounded-md px-1 text-[9px] font-bold text-white sm:text-[10px]" style={{ backgroundColor: '#F575A6' }}>
+                                <Heart size={9} fill="#FFFFFF" color="#FFFFFF" />
+                                <span className="truncate">{lang === 'zh' ? '纪念日' : 'Anniv'}</span>
+                              </div>
+                            )}
+                            {dayBdays.map((b) => (
+                              <div key={b.id} className="flex items-center gap-0.5 truncate rounded-md border px-1 text-[9px] font-bold sm:text-[10px]" style={{ backgroundColor: '#F9CBE7', borderColor: '#F575A6', color: '#6E1843' }}>
+                                <Cake size={9} color="#D83B78" />
+                                <span className="truncate">{getPersonName(b)}</span>
+                              </div>
+                            ))}
+                            {categoryFilters.public &&
+                              [...info.federalHolidays, ...info.stateHolidays, ...info.replacementHolidays].slice(0, 1).map((h, i) => (
+                                <div key={i} className="truncate text-[9px] font-bold leading-tight text-[#5C3A06] sm:text-[10px]">
+                                  {h.name}
+                                </div>
+                              ))}
+                            {categoryFilters.school && info.schoolFestiveLabels.length > 0 && (
+                              <div className="truncate text-[8px] font-bold text-[#7A4F08] sm:text-[9px]">
+                                Cuti KPM
+                              </div>
+                            )}
+                            {categoryFilters.public && info.otherStateHolidays.length > 0 && !showYellow && (
+                              <div className="truncate text-[8px] font-semibold text-[#514266] sm:text-[9px]">
+                                {info.otherStateHolidays[0].states.slice(0, 2).join(', ')}
+                              </div>
+                            )}
+                            {dayEvents.length > 0 && (
+                              <div className="flex items-center gap-0.5 truncate rounded-md px-1 text-[9px] font-bold text-white" style={{ backgroundColor: '#447AC4' }}>
+                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#F9CBE7]" />
+                                <span className="truncate">{dayEvents[0].title}</span>
+                              </div>
+                            )}
+                            <div className="mt-auto flex items-center gap-1 pt-0.5">
+                              {dayTasks.length > 0 && (
+                                <span className="inline-flex items-center gap-0.5 rounded px-1 text-[9px] font-bold" style={{ backgroundColor: '#C4B5E0', color: '#2A1D3D' }}>
+                                  <CheckSquare size={9} /> {dayTasks.filter((tk) => tk.completed).length}/{dayTasks.length}
+                                </span>
+                              )}
+                              {dayNotes.length > 0 && <FileText size={10} color="#F575A6" />}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+
+              {/* WEEK VIEW */}
+              {viewMode === 'week' && (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-7">
+                  {weekDates.map((dk) => {
+                    const info = getDateOfficialInfo(dk, selectedState, schoolGroup);
+                    const { y, d, m } = parseKey(dk);
+                    const isWeekend = getWeekdayMon0(y, m, d) >= 5;
+                    const bdays = birthdays.filter((b) => b.mmdd === dk.slice(5));
+                    const evs = events.filter((ev) => ev.date === dk);
+                    const showYellow = info.hasYellowHighlight;
+                    return (
+                      <button
+                        key={dk}
+                        onClick={() => handleDateClick(dk, true)}
+                        className="flex min-h-[145px] flex-col rounded-2xl border-2 p-3 text-left transition hover:shadow-md"
+                        style={{
+                          background: showYellow ? 'linear-gradient(145deg, #FEF0B3 0%, #FDE68A 100%)' : isWeekend ? theme.weekendBg : theme.dayBg,
+                          borderColor: dk === selectedDate ? theme.selectedBorder : showYellow ? '#E5B83B' : isWeekend ? theme.weekendBorder : theme.dayBorder,
+                          boxShadow: dk === selectedDate ? '0 0 0 3px rgba(245, 117, 166, 0.45)' : 'none'
+                        }}
+                      >
+                        <div className="mb-2 text-xs font-extrabold" style={{ color: isWeekend ? '#9D1D58' : '#1E325C' }}>
+                          {d} {t.months[m - 1].slice(0, 3)}
+                        </div>
+                        <div className="flex flex-col gap-1 text-[10px]">
+                          {bdays.map((b) => (
+                            <span key={b.id} className="rounded px-1.5 py-0.5 font-bold" style={{ backgroundColor: '#F9CBE7', border: '1px solid #F575A6', color: '#6E1843' }}>
+                              🎂 {getPersonName(b)}
+                            </span>
+                          ))}
+                          {info.federalHolidays.map((h, i) => <span key={i} className="font-bold text-[#5C3A06]">{h.name}</span>)}
+                          {info.stateHolidays.map((h, i) => <span key={i} className="font-bold text-[#5C3A06]">{h.name}</span>)}
+                          {info.isSchoolTerm && <span className="font-semibold text-[#7A4F08]">{info.schoolTermLabel}</span>}
+                          {evs.map((ev) => <span key={ev.id} className="rounded px-1 py-0.5 font-bold text-white" style={{ backgroundColor: '#447AC4' }}>• {ev.title}</span>)}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* AGENDA VIEW */}
+              {viewMode === 'agenda' && (
+                <div className="space-y-2">
+                  {Array.from({ length: monthDaysCount }, (_, i) => makeKey(2027, currentMonth, i + 1)).map((dk) => {
+                    const info = getDateOfficialInfo(dk, selectedState, schoolGroup);
+                    const bdays = birthdays.filter((b) => b.mmdd === dk.slice(5));
+                    const annivs = anniversaries.filter((a) => a.mmdd === dk.slice(5));
+                    const evs = events.filter((ev) => ev.date === dk);
+                    const tks = tasks[dk] || [];
+                    const nts = notes[dk] || [];
+                    const hasAny = info.federalHolidays.length || info.stateHolidays.length || info.replacementHolidays.length || bdays.length || annivs.length || evs.length || tks.length || nts.length;
+                    if (!hasAny) return null;
+                    return (
+                      <button
+                        key={dk}
+                        onClick={() => handleDateClick(dk, true)}
+                        className="flex w-full items-start justify-between gap-3 rounded-2xl border-2 p-3 text-left transition hover:shadow-sm"
+                        style={{
+                          background: info.hasYellowHighlight ? 'linear-gradient(90deg, #FEF0B3 0%, #FDE68A 100%)' : theme.dayBg,
+                          borderColor: info.hasYellowHighlight ? '#E5B83B' : theme.dayBorder
+                        }}
+                      >
+                        <div className="w-24 shrink-0 text-xs font-extrabold">{dk}</div>
+                        <div className="flex flex-1 flex-wrap gap-1.5 text-xs">
+                          {annivs.map((a) => <span key={a.id} className="rounded-full px-2 py-0.5 font-bold text-white" style={{ backgroundColor: '#F575A6' }}>❤️ {a.titleEn}</span>)}
+                          {bdays.map((b) => <span key={b.id} className="rounded-full border px-2 py-0.5 font-bold" style={{ backgroundColor: '#F9CBE7', borderColor: '#F575A6', color: '#6E1843' }}>🎂 {getPersonName(b)}</span>)}
+                          {[...info.federalHolidays, ...info.stateHolidays, ...info.replacementHolidays].map((h, i) => (
+                            <span key={i} className="rounded-full border px-2 py-0.5 font-bold" style={{ backgroundColor: '#FEF0B3', borderColor: '#E5B83B', color: '#3B2B08' }}>{h.name}</span>
+                          ))}
+                          {evs.map((ev) => <span key={ev.id} className="rounded-full px-2 py-0.5 font-bold text-white" style={{ backgroundColor: '#447AC4' }}>{ev.title}</span>)}
+                          {tks.length > 0 && <span className="rounded-full px-2 py-0.5 font-bold" style={{ backgroundColor: '#C4B5E0', color: theme.ink }}>{tks.length} tasks</span>}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* YEAR OVERVIEW VIEW */}
+              {viewMode === 'year' && (
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+                  {Array.from({ length: 12 }, (_, idx) => idx + 1).map((m) => {
+                    const days = getDaysInMonth(2027, m);
+                    const startWd = getWeekdayMon0(2027, m, 1);
+                    return (
+                      <div key={m} className="rounded-2xl border-2 p-3 shadow-sm" style={{ background: theme.surface, borderColor: theme.borderAlt }}>
+                        <button
+                          onClick={() => { setCurrentMonth(m); setViewMode('month'); }}
+                          className="mb-2 rounded-full px-3 py-0.5 text-sm font-bold text-white hover:opacity-90"
+                          style={{ background: 'linear-gradient(90deg, #F575A6 0%, #447AC4 100%)' }}
+                        >
+                          {t.months[m - 1]}
+                        </button>
+                        <div className="grid grid-cols-7 gap-1 text-center text-[10px]">
+                          {Array.from({ length: startWd }, (_, i) => <div key={`e-${i}`} />)}
+                          {Array.from({ length: days }, (_, i) => {
+                            const d = i + 1;
+                            const k = makeKey(2027, m, d);
+                            const info = getDateOfficialInfo(k, selectedState, schoolGroup);
+                            const isWeekend = getWeekdayMon0(2027, m, d) >= 5;
+                            const hasB = birthdays.some((b) => b.mmdd === k.slice(5));
+                            const isAnniv = anniversaries.some((a) => a.mmdd === k.slice(5));
+                            return (
+                              <button
+                                key={k}
+                                onClick={() => { handleDateClick(k, true); setViewMode('month'); }}
+                                className="relative flex h-6 w-full items-center justify-center rounded-md border text-[10px] font-bold transition hover:scale-110"
+                                style={{
+                                  background: info.hasYellowHighlight ? '#FEF0B3' : isWeekend ? '#F9CBE7' : '#DCE7FA',
+                                  borderColor: info.hasYellowHighlight ? '#E5B83B' : isWeekend ? '#F795C7' : '#85AADF'
+                                }}
+                              >
+                                {d}
+                                {hasB && <span className="absolute bottom-0.5 h-1.5 w-1.5 rounded-full bg-[#F575A6]" />}
+                                {isAnniv && <span className="absolute -top-0.5 right-0 text-[8px]">❤️</span>}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* LEGEND */}
+              <div className="mt-5 flex flex-wrap gap-3 border-t-2 pt-4 text-[11px] font-semibold" style={{ borderColor: theme.border, color: theme.ink }}>
+                <span className="inline-flex items-center gap-1.5"><span className="h-3.5 w-3.5 rounded border-2 border-[#E5B83B] bg-[#FEF0B3]" />{t.legend.schoolTerm} / {t.legend.federal} / {t.legend.state}</span>
+                <span className="inline-flex items-center gap-1.5"><span className="h-3.5 w-3.5 rounded border-2 border-[#85AADF] bg-[#DCE7FA]" />Weekday</span>
+                <span className="inline-flex items-center gap-1.5"><span className="h-3.5 w-3.5 rounded border-2 border-[#F795C7] bg-[#F9CBE7]" />Weekend</span>
+                <span className="inline-flex items-center gap-1.5"><Cake size={13} color="#F575A6" />{t.legend.birthday}</span>
+                <span className="inline-flex items-center gap-1.5"><Heart size={13} fill="#F575A6" color="#F575A6" />{t.legend.anniversary}</span>
+                <span className="inline-flex items-center gap-1.5"><span className="h-3 w-3 rounded-full bg-[#447AC4]" />{t.legend.event}</span>
+                <span className="inline-flex items-center gap-1.5"><CheckSquare size={13} color="#447AC4" />{t.legend.task}</span>
+              </div>
+            </div>
+          </div>
+
+          {/* RIGHT: PERSISTENT DESKTOP DATE DETAILS PANEL */}
+          <aside className="no-print hidden lg:col-span-4 lg:block">
+            <div
+              className="sticky top-24 max-h-[calc(100vh-7rem)] overflow-y-auto rounded-3xl border-2 p-5"
+              style={{
+                background: theme.card,
+                borderColor: '#F795C7',
+                boxShadow: theme.shadow
+              }}
+            >
+              {renderDateDetails()}
+            </div>
+          </aside>
+        </div>
+
+        {/* DASHBOARD SECTIONS BELOW CALENDAR */}
+        <section className="no-print mt-8 grid grid-cols-1 gap-6 md:grid-cols-2 xl:grid-cols-3">
+          {/* Next Birthday Widget */}
+          <div className="rounded-3xl border-2 p-5 shadow-md" style={{ background: 'linear-gradient(135deg, #F9CBE7 0%, #F795C7 100%)', borderColor: '#F575A6' }}>
+            <div className="mb-2 flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-[#5A1233]">
+              <Cake size={15} /> {t.upcomingBirthday}
+            </div>
+            {nextBirthday ? (
+              <button onClick={() => handleDateClick(nextBirthday.date, true)} className="text-left">
+                <div className="text-lg font-extrabold" style={{ color: '#2A1D3D' }}>{nextBirthday.title}</div>
+                <div className="mt-1 inline-block rounded-full px-2.5 py-0.5 text-xs font-bold text-white" style={{ backgroundColor: '#F575A6' }}>{nextBirthday.date}</div>
+              </button>
+            ) : (
+              <p className="text-xs text-[#5A1233]">—</p>
+            )}
+          </div>
+
+          {/* Upcoming Events & Countdowns */}
+          <div className="rounded-3xl border-2 p-5 shadow-md" style={{ background: theme.card, borderColor: '#85AADF' }}>
+            <h3 className="mb-3 text-sm font-extrabold" style={{ color: theme.ink }}>{t.upcomingEvents}</h3>
+            <div className="space-y-2">
+              {upcomingCountdowns.slice(0, 5).map((item) => (
+                <button
+                  key={`${item.type}-${item.id}`}
+                  onClick={() => handleDateClick(item.date, true)}
+                  className="flex w-full items-center justify-between gap-2 rounded-xl border-2 px-3 py-2 text-left text-xs font-semibold transition hover:scale-[1.01]"
+                  style={{ backgroundColor: theme.inputBg, borderColor: theme.borderAlt }}
+                >
+                  <span className="truncate">{item.title}</span>
+                  <span className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold text-white" style={{ backgroundColor: '#447AC4' }}>{item.date.slice(5)}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Monthly Overview & Statistics */}
+          <div className="rounded-3xl border-2 p-5 shadow-md" style={{ background: theme.card, borderColor: '#C4B5E0' }}>
+            <h3 className="mb-3 text-sm font-extrabold" style={{ color: theme.ink }}>{t.monthlyStats} ({t.months[currentMonth - 1]})</h3>
+            <div className="grid grid-cols-3 gap-2 text-center">
+              {[
+                { label: t.schoolHolidayDays, val: monthlyStats.schoolDays, bg: '#FEF0B3', border: '#E5B83B' },
+                { label: t.publicHolidays, val: monthlyStats.publicHolidayCount, bg: '#FEF0B3', border: '#E5B83B' },
+                { label: t.personalEvents, val: monthlyStats.eventCount, bg: '#85AADF', border: '#447AC4', light: true },
+                { label: t.birthdays, val: monthlyStats.birthdayCount, bg: '#F795C7', border: '#F575A6' },
+                { label: t.pendingTasks, val: monthlyStats.pendingCount, bg: '#C4B5E0', border: '#8E78BD' },
+                { label: t.completedTasks, val: monthlyStats.completedCount, bg: '#F9CBE7', border: '#F575A6' }
+              ].map((stat, i) => (
+                <div key={i} className="rounded-2xl border-2 p-2.5" style={{ backgroundColor: stat.bg, borderColor: stat.border, color: stat.light ? '#102447' : theme.ink }}>
+                  <div className="text-lg font-extrabold">{stat.val}</div>
+                  <div className="text-[10px] font-bold leading-tight opacity-85">{stat.label}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>
+
+        {/* DATA SOURCES FOOTER */}
+        <footer className="no-print mt-8 rounded-3xl border-2 p-5 text-xs shadow-sm" style={{ background: theme.card, borderColor: '#85AADF', color: theme.muted }}>
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 font-bold" style={{ color: theme.ink }}>
+            <span className="inline-flex items-center gap-1.5"><Info size={14} color="#447AC4" /> {t.dataSources}</span>
+            <span className="font-semibold opacity-80">{t.lastVerified}</span>
+          </div>
+          <div className="flex flex-wrap gap-x-5 gap-y-1.5 font-medium">
+            <a href="https://www.moe.gov.my/surat-siaran-kpm-bil1-tahun-2027-kalendar-akademik" target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 underline hover:opacity-80" style={{ color: '#447AC4' }}>
+              KPM 2027 Academic Calendar <ExternalLink size={11} />
+            </a>
+            <a href="https://www.kabinet.gov.my/storage/2026/12/Kalendar-Akademik-Tahun-2027.pdf" target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 underline hover:opacity-80" style={{ color: '#447AC4' }}>
+              Kalendar Akademik 2027 PDF <ExternalLink size={11} />
+            </a>
+            <a href="https://www.kabinet.gov.my/hari-kelepasan-am/" target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 underline hover:opacity-80" style={{ color: '#447AC4' }}>
+              BKPP JPM Hari Kelepasan Am <ExternalLink size={11} />
+            </a>
+          </div>
+          <p className="mt-2 font-medium opacity-85">{t.tentativeNote}</p>
+        </footer>
+      </main>
+
+      {/* FLOATING QUICK ADD BUTTON */}
+      <button
+        onClick={() => {
+          setEvForm({ id: null, title: '', date: selectedDate, allDay: false, startTime: '09:00', endTime: '10:00', location: '', description: '', category: 'personal', reminder: '1' });
+          setQuickAddTab('event');
+        }}
+        className="no-print fixed bottom-6 right-6 z-30 flex h-14 w-14 items-center justify-center rounded-full border-2 text-white shadow-xl transition hover:scale-110"
+        style={{ background: 'linear-gradient(135deg, #F575A6 0%, #447AC4 100%)', borderColor: '#F9CBE7' }}
+        aria-label="Quick Add"
+      >
+        <Plus size={26} />
+      </button>
+
+      {/* MOBILE BOTTOM SHEET FOR DATE DETAILS */}
+      {mobileSheetOpen && (
+        <div className="no-print fixed inset-0 z-40 flex items-end lg:hidden" style={{ backgroundColor: 'rgba(42, 29, 61, 0.45)' }} onClick={() => setMobileSheetOpen(false)}>
+          <div
+            className="max-h-[82vh] w-full overflow-y-auto rounded-t-3xl border-t-4 p-5 shadow-2xl"
+            style={{ background: theme.card, borderColor: '#F575A6' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mx-auto mb-3 h-1.5 w-12 rounded-full" style={{ backgroundColor: '#F575A6' }} />
+            {renderDateDetails()}
+          </div>
+        </div>
+      )}
+
+      {/* QUICK ADD MODAL */}
+      {quickAddTab && (
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center p-4" style={{ backgroundColor: 'rgba(42, 29, 61, 0.45)' }} onClick={() => setQuickAddTab(null)}>
+          <div className="w-full max-w-md rounded-3xl border-2 p-6 shadow-2xl" style={{ background: theme.card, borderColor: '#F575A6' }} onClick={(e) => e.stopPropagation()}>
+            <div className="mb-4 flex items-center justify-between">
+              <div className="flex gap-2">
+                {['event', 'birthday'].map((tab) => (
+                  <button
+                    key={tab}
+                    onClick={() => setQuickAddTab(tab)}
+                    className="rounded-full border-2 px-3.5 py-1.5 text-xs font-bold transition"
+                    style={{
+                      backgroundColor: quickAddTab === tab ? (tab === 'event' ? '#447AC4' : '#F575A6') : theme.inputBg,
+                      borderColor: tab === 'event' ? '#447AC4' : '#F575A6',
+                      color: quickAddTab === tab ? '#FFFFFF' : theme.ink
+                    }}
+                  >
+                    {tab === 'event' ? t.addEvent : t.addBirthday}
+                  </button>
+                ))}
+              </div>
+              <button onClick={() => setQuickAddTab(null)}><X size={18} /></button>
+            </div>
+
+            {quickAddTab === 'event' ? (
+              <form onSubmit={handleSaveEvent} className="space-y-3 text-xs">
+                <input required value={evForm.title} onChange={(e) => setEvForm({ ...evForm, title: e.target.value })} placeholder="Event title" className="w-full rounded-xl border-2 px-3 py-2 outline-none" style={{ backgroundColor: theme.inputBg, borderColor: '#85AADF' }} />
+                <div className="grid grid-cols-2 gap-2">
+                  <input type="date" value={evForm.date} onChange={(e) => setEvForm({ ...evForm, date: e.target.value })} className="rounded-xl border-2 px-3 py-2" style={{ backgroundColor: theme.inputBg, borderColor: '#85AADF' }} />
+                  <select value={evForm.reminder} onChange={(e) => setEvForm({ ...evForm, reminder: e.target.value })} className="rounded-xl border-2 px-3 py-2" style={{ backgroundColor: theme.inputBg, borderColor: '#85AADF' }}>
+                    <option value="none">No reminder</option>
+                    <option value="0">On the day</option>
+                    <option value="1">1 day before</option>
+                    <option value="3">3 days before</option>
+                    <option value="7">7 days before</option>
+                  </select>
+                </div>
+                <label className="flex items-center gap-2 font-semibold">
+                  <input type="checkbox" checked={evForm.allDay} onChange={(e) => setEvForm({ ...evForm, allDay: e.target.checked })} /> {t.allDay}
+                </label>
+                {!evForm.allDay && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <input type="time" value={evForm.startTime} onChange={(e) => setEvForm({ ...evForm, startTime: e.target.value })} className="rounded-xl border-2 px-3 py-2" style={{ backgroundColor: theme.inputBg, borderColor: '#85AADF' }} />
+                    <input type="time" value={evForm.endTime} onChange={(e) => setEvForm({ ...evForm, endTime: e.target.value })} className="rounded-xl border-2 px-3 py-2" style={{ backgroundColor: theme.inputBg, borderColor: '#85AADF' }} />
+                  </div>
+                )}
+                <input value={evForm.location} onChange={(e) => setEvForm({ ...evForm, location: e.target.value })} placeholder="Location" className="w-full rounded-xl border-2 px-3 py-2" style={{ backgroundColor: theme.inputBg, borderColor: '#85AADF' }} />
+                <textarea rows={2} value={evForm.description} onChange={(e) => setEvForm({ ...evForm, description: e.target.value })} placeholder="Description" className="w-full rounded-xl border-2 px-3 py-2" style={{ backgroundColor: theme.inputBg, borderColor: '#85AADF' }} />
+                <button type="submit" className="w-full rounded-xl py-2.5 font-bold text-white shadow-sm" style={{ backgroundColor: '#447AC4' }}>
+                  {t.saveNote}
+                </button>
+              </form>
+            ) : (
+              <form onSubmit={handleAddBirthday} className="space-y-3 text-xs">
+                <input required value={bdayForm.name} onChange={(e) => setBdayForm({ ...bdayForm, name: e.target.value })} placeholder="Name" className="w-full rounded-xl border-2 px-3 py-2" style={{ backgroundColor: theme.inputBg, borderColor: '#F795C7' }} />
+                <input required pattern="\d{2}-\d{2}" value={bdayForm.mmdd} onChange={(e) => setBdayForm({ ...bdayForm, mmdd: e.target.value })} placeholder="MM-DD (e.g., 06-15)" className="w-full rounded-xl border-2 px-3 py-2" style={{ backgroundColor: theme.inputBg, borderColor: '#F795C7' }} />
+                <button type="submit" className="w-full rounded-xl py-2.5 font-bold text-white shadow-sm" style={{ backgroundColor: '#F575A6' }}>
+                  {t.addBirthday}
+                </button>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* SETTINGS & BACKUP MODAL */}
+      {showSettings && (
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center p-4" style={{ backgroundColor: 'rgba(42, 29, 61, 0.45)' }} onClick={() => setShowSettings(false)}>
+          <div className="w-full max-w-md rounded-3xl border-2 p-6 shadow-2xl" style={{ background: theme.card, borderColor: '#447AC4' }} onClick={(e) => e.stopPropagation()}>
+            <div className="mb-4 flex items-center justify-between">
+              <h3 className="text-lg font-extrabold">{t.settings}</h3>
+              <button onClick={() => setShowSettings(false)}><X size={18} /></button>
+            </div>
+            <div className="space-y-4 text-sm">
+              <div>
+                <div className="mb-2 text-xs font-bold" style={{ color: theme.muted }}>{t.theme}</div>
+                <div className="grid grid-cols-2 gap-2">
+                  {Object.entries(THEMES).map(([k, th]) => (
+                    <button
+                      key={k}
+                      onClick={() => handleThemeChange(k)}
+                      className="rounded-xl border-2 px-3 py-2 text-xs font-bold"
+                      style={{
+                        background: th.canvas,
+                        borderColor: themeKey === k ? '#2A1D3D' : th.borderAlt,
+                        color: th.ink
+                      }}
+                    >
+                      {th.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="mt-2.5 flex items-center gap-1.5 rounded-xl border p-2" style={{ backgroundColor: theme.inputBg, borderColor: theme.border }}>
+                  {PALETTE_SWATCHES.map((hex) => (
+                    <div key={hex} className="h-5 flex-1 rounded-md border border-black/10" style={{ backgroundColor: hex }} title={hex} />
+                  ))}
+                </div>
+              </div>
+              <label className="flex items-center justify-between rounded-xl border-2 p-3" style={{ backgroundColor: theme.inputBg, borderColor: theme.borderAlt }}>
+                <span className="text-xs font-bold">{t.animations}</span>
+                <input type="checkbox" checked={animationsEnabled} onChange={(e) => handleToggleAnimations(e.target.checked)} />
+              </label>
+              <button
+                onClick={() => {
+                  setShowSettings(false);
+                  setShowSyncModal(true);
+                }}
+                className="flex w-full items-center justify-between rounded-xl border-2 p-3 text-xs font-bold transition hover:opacity-90"
+                style={{ backgroundColor: '#DCE7FA', borderColor: '#447AC4', color: '#1E325C' }}
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Cloud size={15} color="#447AC4" /> {t.syncTitle}
+                </span>
+                <span className="rounded-full px-2 py-0.5 text-[10px] font-bold text-white" style={{ backgroundColor: syncStatus === 'synced' ? '#447AC4' : '#F575A6' }}>
+                  {syncStatus === 'synced' ? t.syncStatusSynced : syncStatus === 'error' ? t.syncStatusError : t.syncStatusOffline}
+                </span>
+              </button>
+              <div>
+                <div className="mb-2 text-xs font-bold" style={{ color: theme.muted }}>{t.backup}</div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button onClick={handleExportJSON} className="inline-flex items-center justify-center gap-1.5 rounded-xl border-2 py-2 text-xs font-bold hover:opacity-90" style={{ backgroundColor: theme.inputBg, borderColor: '#447AC4' }}>
+                    <Download size={14} /> {t.exportJson}
+                  </button>
+                  <button onClick={() => fileInputRef.current?.click()} className="inline-flex items-center justify-center gap-1.5 rounded-xl border-2 py-2 text-xs font-bold hover:opacity-90" style={{ backgroundColor: theme.inputBg, borderColor: '#F575A6' }}>
+                    <Upload size={14} /> {t.importJson}
+                  </button>
+                  <button onClick={handleExportICS} className="inline-flex items-center justify-center gap-1.5 rounded-xl border-2 py-2 text-xs font-bold hover:opacity-90" style={{ backgroundColor: theme.inputBg, borderColor: '#85AADF' }}>
+                    <CalendarIcon size={14} /> {t.exportIcs}
+                  </button>
+                  <button onClick={() => window.print()} className="inline-flex items-center justify-center gap-1.5 rounded-xl border-2 py-2 text-xs font-bold hover:opacity-90" style={{ backgroundColor: theme.inputBg, borderColor: '#C4B5E0' }}>
+                    <Printer size={14} /> {t.printCal}
+                  </button>
+                </div>
+                <input ref={fileInputRef} type="file" accept=".json" className="hidden" onChange={handleImportFile} />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* IMPORT CONFIRMATION MODAL */}
+      {importPending && (
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center p-4" style={{ backgroundColor: 'rgba(42, 29, 61, 0.5)' }}>
+          <div className="w-full max-w-sm rounded-3xl border-2 p-6 shadow-2xl" style={{ background: theme.card, borderColor: '#447AC4' }}>
+            <h3 className="mb-2 text-lg font-extrabold">Confirm Import</h3>
+            <p className="mb-4 text-xs" style={{ color: theme.muted }}>
+              Found {importPending.events?.length || 0} events, {Object.keys(importPending.notes || {}).length} note days, {Object.keys(importPending.tasks || {}).length} task days.
+            </p>
+            <div className="flex flex-col gap-2">
+              <button onClick={() => applyImport('merge')} className="rounded-xl py-2 text-xs font-bold text-white" style={{ backgroundColor: '#447AC4' }}>Merge (Safe)</button>
+              <button onClick={() => applyImport('replace')} className="rounded-xl py-2 text-xs font-bold text-white" style={{ backgroundColor: '#F575A6' }}>Replace All</button>
+              <button onClick={() => setImportPending(null)} className="rounded-xl border-2 py-2 text-xs font-semibold" style={{ backgroundColor: theme.inputBg, borderColor: theme.border }}>Cancel</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* REMINDERS MODAL */}
+      {showReminders && (
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center p-4" style={{ backgroundColor: 'rgba(42, 29, 61, 0.45)' }} onClick={() => setShowReminders(false)}>
+          <div className="w-full max-w-md rounded-3xl border-2 p-6 shadow-2xl" style={{ background: theme.card, borderColor: '#85AADF' }} onClick={(e) => e.stopPropagation()}>
+            <div className="mb-4 flex items-center justify-between">
+              <h3 className="text-lg font-extrabold">{t.reminders}</h3>
+              <button onClick={() => setShowReminders(false)}><X size={18} /></button>
+            </div>
+            <button
+              onClick={requestBrowserNotifications}
+              className="mb-4 w-full rounded-xl border-2 py-2 text-xs font-bold text-white transition hover:opacity-90"
+              style={{ borderColor: '#447AC4', backgroundColor: '#447AC4' }}
+            >
+              {t.enableNotif} ({notifStatus})
+            </button>
+            {activeReminders.length === 0 ? (
+              <p className="text-xs font-medium" style={{ color: theme.muted }}>No active reminders right now.</p>
+            ) : (
+              <div className="space-y-2">
+                {activeReminders.map((r) => (
+                  <div key={r.id} className="flex items-center justify-between rounded-xl border-2 p-3 text-xs" style={{ backgroundColor: theme.inputBg, borderColor: '#F795C7' }}>
+                    <div>
+                      <div className="font-bold">{r.title}</div>
+                      <div style={{ color: theme.muted }}>{r.date}</div>
+                    </div>
+                    <button onClick={() => handleDismissReminder(r.id)} className="font-bold underline" style={{ color: '#F575A6' }}>Dismiss</button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* CROSS-DEVICE CLOUD SYNC MODAL */}
+      {showSyncModal && (
+        <div
+          className="no-print fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ backgroundColor: 'rgba(42, 29, 61, 0.45)' }}
+          onClick={() => setShowSyncModal(false)}
+        >
+          <div
+            className="max-h-[88vh] w-full max-w-md overflow-y-auto rounded-3xl border-2 p-6 shadow-2xl"
+            style={{ background: theme.card, borderColor: '#447AC4' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-3 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <div
+                  className="flex h-9 w-9 items-center justify-center rounded-xl text-white"
+                  style={{ background: 'linear-gradient(135deg, #447AC4 0%, #F575A6 100%)' }}
+                >
+                  <Cloud size={18} />
+                </div>
+                <div>
+                  <h3 className="text-base font-extrabold">{t.syncTitle}</h3>
+                  <div className="text-[11px] font-semibold" style={{ color: theme.muted }}>
+                    {syncStatus === 'synced'
+                      ? `${t.syncStatusSynced}${lastSyncTime ? ` · ${t.syncLastTime} ${lastSyncTime}` : ''}`
+                      : syncStatus === 'syncing'
+                      ? t.syncStatusSyncing
+                      : syncStatus === 'connecting'
+                      ? t.syncStatusConnecting
+                      : syncStatus === 'error'
+                      ? `${t.syncStatusError}: ${syncError}`
+                      : t.syncStatusOffline}
+                  </div>
+                </div>
+              </div>
+              <button onClick={() => setShowSyncModal(false)}><X size={18} /></button>
+            </div>
+
+            <p className="mb-4 text-xs leading-relaxed" style={{ color: theme.muted }}>
+              {t.syncSubtitle}
+            </p>
+
+            {/* Mode 1: Private Account Sync */}
+            <div
+              className="mb-3 rounded-2xl border-2 p-3.5 transition"
+              style={{
+                backgroundColor: syncMode === 'account' ? '#DCE7FA' : theme.inputBg,
+                borderColor: syncMode === 'account' ? '#447AC4' : theme.border
+              }}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <ShieldCheck size={17} color="#447AC4" className="mt-0.5 shrink-0" />
+                  <div>
+                    <div className="text-xs font-extrabold">{t.syncModeAccount}</div>
+                    <p className="mt-0.5 text-[11px]" style={{ color: theme.muted }}>
+                      {t.syncModeAccountDesc}
+                    </p>
+                  </div>
+                </div>
+                {syncMode === 'account' ? (
+                  <span className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold text-white" style={{ backgroundColor: '#447AC4' }}>
+                    {t.syncStatusSynced}
+                  </span>
+                ) : (
+                  <button
+                    onClick={handleSwitchToAccount}
+                    className="shrink-0 rounded-full border-2 px-2.5 py-0.5 text-[10px] font-bold"
+                    style={{ borderColor: '#447AC4', color: '#1E325C' }}
+                  >
+                    切换
+                  </button>
+                )}
+              </div>
+              {user?.uid && (
+                <div className="mt-2.5 rounded-xl border px-2.5 py-1.5 text-[10px]" style={{ backgroundColor: 'rgba(255,255,255,0.65)', borderColor: '#85AADF' }}>
+                  <div className="font-bold opacity-75">{t.syncMyId}:</div>
+                  <div className="mt-0.5 flex items-center justify-between gap-2">
+                    <code className="break-all font-mono text-[10px] font-semibold" style={{ color: '#1E325C' }}>
+                      {user.uid}
+                    </code>
+                    <button
+                      onClick={() => handleCopyText(user.uid, lang === 'zh' ? '已复制账号 ID' : 'Account ID copied')}
+                      className="shrink-0 rounded p-1 hover:bg-black/5"
+                    >
+                      <Copy size={12} color="#447AC4" />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Mode 2: Shared / Cross-Device Sync Code */}
+            <div
+              className="mb-4 rounded-2xl border-2 p-3.5 transition"
+              style={{
+                backgroundColor: syncMode === 'room' ? '#F9CBE7' : theme.inputBg,
+                borderColor: syncMode === 'room' ? '#F575A6' : theme.border
+              }}
+            >
+              <div className="mb-2 flex items-start gap-2">
+                <Users size={17} color="#F575A6" className="mt-0.5 shrink-0" />
+                <div>
+                  <div className="text-xs font-extrabold">{t.syncModeRoom}</div>
+                  <p className="mt-0.5 text-[11px]" style={{ color: theme.muted }}>
+                    {t.syncModeRoomDesc}
+                  </p>
+                </div>
+              </div>
+
+              <form onSubmit={handleConnectRoom} className="space-y-2">
+                <div className="flex gap-1.5">
+                  <input
+                    value={roomInput}
+                    onChange={(e) => setRoomInput(e.target.value)}
+                    placeholder={t.syncCodePlaceholder}
+                    className="min-w-0 flex-1 rounded-xl border-2 px-3 py-1.5 text-xs font-semibold outline-none"
+                    style={{ backgroundColor: 'rgba(255,255,255,0.85)', borderColor: '#F575A6', color: theme.ink }}
+                  />
+                  <button
+                    type="submit"
+                    className="shrink-0 rounded-xl px-3.5 py-1.5 text-xs font-bold text-white shadow-sm transition hover:opacity-90"
+                    style={{ backgroundColor: '#F575A6' }}
+                  >
+                    {t.syncConnect}
+                  </button>
+                </div>
+                <label className="flex items-center gap-2 text-[11px] font-semibold" style={{ color: theme.ink }}>
+                  <input
+                    type="checkbox"
+                    checked={mergeOnSwitch}
+                    onChange={(e) => setMergeOnSwitch(e.target.checked)}
+                  />
+                  {t.syncMergeOnSwitch}
+                </label>
+              </form>
+
+              {syncMode === 'room' && syncRoomCode && (
+                <div className="mt-3 flex flex-wrap items-center gap-2 border-t pt-2.5" style={{ borderColor: 'rgba(245, 117, 166, 0.4)' }}>
+                  <button
+                    onClick={() => handleCopyText(syncRoomCode, lang === 'zh' ? '已复制同步口令' : 'Sync code copied')}
+                    className="inline-flex items-center gap-1 rounded-full border-2 px-3 py-1 text-[11px] font-bold"
+                    style={{ backgroundColor: 'rgba(255,255,255,0.8)', borderColor: '#F575A6', color: '#6E1843' }}
+                  >
+                    <Copy size={12} /> {t.syncCopyCode}
+                  </button>
+                  <button
+                    onClick={() => {
+                      const shareUrl = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(syncRoomCode)}`;
+                      handleCopyText(shareUrl, lang === 'zh' ? '已复制带同步口令的链接' : 'Sync link copied');
+                    }}
+                    className="inline-flex items-center gap-1 rounded-full border-2 px-3 py-1 text-[11px] font-bold text-white"
+                    style={{ backgroundColor: '#447AC4', borderColor: '#447AC4' }}
+                  >
+                    <Link2 size={12} /> {t.syncCopyLink}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <button
+                onClick={() => {
+                  setSyncRefreshTick((c) => c + 1);
+                  showToast(lang === 'zh' ? '正在刷新云端数据...' : 'Refreshing cloud sync...');
+                }}
+                className="inline-flex items-center gap-1.5 rounded-full border-2 px-3.5 py-1.5 text-xs font-bold transition hover:opacity-90"
+                style={{ backgroundColor: theme.inputBg, borderColor: '#447AC4', color: '#1E325C' }}
+              >
+                <RefreshCw size={13} className={syncStatus === 'syncing' || syncStatus === 'connecting' ? 'animate-spin' : ''} />
+                {t.syncNow}
+              </button>
+              <button
+                onClick={() => setShowSyncModal(false)}
+                className="rounded-full px-4 py-1.5 text-xs font-bold text-white"
+                style={{ background: 'linear-gradient(90deg, #F575A6 0%, #447AC4 100%)' }}
+              >
+                {t.close}
+              </button>
+            </div>
+
+            <p className="mt-3 text-[10px] font-medium opacity-80" style={{ color: theme.muted }}>
+              {t.syncStorageHint}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* CELEBRATION OVERLAY */}
+      {celebration && (
+        <CelebrationOverlay
+          type={celebration.type}
+          names={celebration.names}
+          dateLabel={celebration.dateLabel}
+          animationsEnabled={animationsEnabled}
+          onClose={() => setCelebration(null)}
+          onReplay={() => {}}
+          t={t}
+        />
+      )}
+
+      {/* TOAST */}
+      {toast && (
+        <div className="no-print fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-full border-2 px-5 py-2.5 text-xs font-bold text-white shadow-lg" style={{ background: 'linear-gradient(90deg, #F575A6 0%, #447AC4 100%)', borderColor: '#F9CBE7' }}>
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
